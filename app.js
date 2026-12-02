@@ -1,0 +1,5055 @@
+import {
+  FaceLandmarker,
+  FaceDetector,
+  FilesetResolver,
+  DrawingUtils,
+} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+// DOM Elements
+const statusBadge = document.getElementById("status-badge");
+const webcamBtn = document.getElementById("webcam-btn");
+const cameraSelect = document.getElementById("camera-select");
+const refreshCamerasBtn = document.getElementById("refresh-cameras-btn");
+const addCameraBtn = document.getElementById("add-camera-btn");
+const externalCamToggleBtn = document.getElementById("external-cam-toggle-btn");
+const externalCamPanel = document.getElementById("external-cam-panel");
+const externalCamUrlInput = document.getElementById("external-cam-url");
+const externalCamNameInput = document.getElementById("external-cam-name");
+const externalCamTypeSelect = document.getElementById("external-cam-type");
+const externalCamConnectBtn = document.getElementById("external-cam-connect-btn");
+const imageUpload = document.getElementById("image-upload");
+const maxFacesSelect = document.getElementById("max-faces-select");
+const uniqueMatchCheckbox = document.getElementById("unique-match-mode");
+const maskModeCheckbox = document.getElementById("mask-mode");
+const toggleMesh = document.getElementById("toggle-mesh");
+const toggleEmotion = document.getElementById("toggle-emotion");
+const crowdTileCheckbox = document.getElementById("crowd-tile-mode");
+const confidenceSlider = document.getElementById("confidence-slider");
+const confidenceVal = document.getElementById("confidence-val");
+const thresholdSlider = document.getElementById("threshold-slider");
+const thresholdVal = document.getElementById("threshold-val");
+
+const cameraGrid = document.getElementById("camera-grid");
+const uploadedImage = document.getElementById("uploaded-image");
+const canvasElement = document.getElementById("output-canvas");
+const canvasCtx = canvasElement.getContext("2d");
+const placeholder = document.getElementById("placeholder");
+
+const activeCamerasCountEl = document.getElementById("active-cameras-count");
+const faceCountEl = document.getElementById("face-count");
+const detectorSourceEl = document.getElementById("detector-source");
+const registeredPeopleCountEl = document.getElementById("registered-people-count");
+const fpsCounterEl = document.getElementById("fps-counter");
+
+const personNameInput = document.getElementById("person-name");
+const targetFaceSelect = document.getElementById("target-face-select");
+const sampleNoteSelect = document.getElementById("sample-note");
+const captureBtn = document.getElementById("capture-btn");
+const burstBtn = document.getElementById("burst-btn");
+const telemetrySummary = document.getElementById("telemetry-summary");
+const emotionPanel = document.getElementById("emotion-panel");
+const blendshapesList = document.getElementById("blendshapes-list");
+const datasetList = document.getElementById("dataset-list");
+const sampleCountEl = document.getElementById("sample-count");
+const exportBtn = document.getElementById("export-btn");
+const clearBtn = document.getElementById("clear-btn");
+
+let faceLandmarker = null;
+let faceDetector = null;
+let faceApi = null;
+let deepNetReady = false;
+let expressionNetReady = false;
+let ssdNetReady = false;
+let landmark68NetReady = false;
+let deepNetLoadPromise = null;
+
+let runningMode = "IMAGE";
+let lastTelemetryUpdateMs = 0;
+
+// Multi-camera & image state
+const activeCameras = []; // Array of CameraSlot objects
+let activeCameraId = null;
+let nextCameraSlotSeq = 1;
+let schedulerRunning = false;
+let schedulerCamCursor = 0;
+let availableVideoDevices = [];
+
+let imageDetections = [];
+let currentDetections = []; // Active view detections (active camera or uploaded image)
+const capturedSamples = [];
+let cachedPrototypes = null; // Invalidated whenever capturedSamples mutates
+const drawingUtils = new DrawingUtils(canvasCtx);
+
+const MAX_CAMERAS = 4;
+const MAX_NEURAL_PER_VIDEO_FRAME = 2;
+
+function invalidatePrototypeCache() {
+  cachedPrototypes = null;
+}
+
+// Offscreen canvases for aligned appearance extraction, mask pixel analysis, tiling & thumbnails
+const alignedCanvas = document.createElement("canvas");
+alignedCanvas.width = 96;
+alignedCanvas.height = 96;
+const alignedCtx = alignedCanvas.getContext("2d", { willReadFrequently: true });
+alignedCtx.imageSmoothingEnabled = true;
+alignedCtx.imageSmoothingQuality = "high";
+
+const deepCropCanvas = document.createElement("canvas");
+deepCropCanvas.width = 150;
+deepCropCanvas.height = 150;
+const deepCropCtx = deepCropCanvas.getContext("2d", { willReadFrequently: true });
+deepCropCtx.imageSmoothingEnabled = true;
+deepCropCtx.imageSmoothingQuality = "high";
+
+const flipDeepCanvas = document.createElement("canvas");
+flipDeepCanvas.width = 150;
+flipDeepCanvas.height = 150;
+const flipDeepCtx = flipDeepCanvas.getContext("2d");
+
+const ssdCanvas = document.createElement("canvas");
+const ssdCtx = ssdCanvas.getContext("2d");
+
+const profileCropCanvas = document.createElement("canvas");
+const profileCropCtx = profileCropCanvas.getContext("2d");
+
+const tileCanvas = document.createElement("canvas");
+const tileCtx = tileCanvas.getContext("2d");
+
+const LANDMARKER_MODEL_URL =
+  "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+const DETECTOR_MODEL_URL =
+  "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite";
+const WASM_ROOT_URL =
+  "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+
+// Upper-face (Periocular) landmark indices visible above a face mask
+const UPPER_FACE_INDICES = [
+  33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246,
+  468, 469, 470, 471, 472,
+  263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466,
+  473, 474, 475, 476, 477,
+  46, 53, 52, 65, 55, 70, 63, 105, 66, 107,
+  276, 283, 282, 295, 285, 300, 293, 334, 296, 336,
+  168, 6, 197, 195, 5, 8, 9, 151, 10,
+  109, 67, 103, 54, 21, 162, 127, 234, 338, 297, 332, 284, 251, 389, 356, 454,
+];
+
+const PERSON_COLORS = [
+  "#10b981",
+  "#3b82f6",
+  "#f59e0b",
+  "#ec4899",
+  "#8b5cf6",
+  "#06b6d4",
+  "#84cc16",
+  "#f97316",
+  "#14b8a6",
+  "#6366f1",
+  "#eab308",
+  "#f43f5e",
+  "#a855f7",
+  "#0ea5e9",
+  "#22c55e",
+  "#fb923c",
+];
+
+// 1. Initialize MediaPipe FaceLandmarker + FaceDetector + Deep ResNet-34 + ExpressionNet
+async function initModels() {
+  try {
+    const filesetResolver = await FilesetResolver.forVisionTasks(WASM_ROOT_URL);
+    const minConf = parseFloat(confidenceSlider.value) || 0.15;
+    const maxFaces = parseInt(maxFacesSelect.value, 10) || 50;
+
+    async function createWithDelegate(delegate) {
+      const landmarker = await FaceLandmarker.createFromOptions(filesetResolver, {
+        baseOptions: {
+          modelAssetPath: LANDMARKER_MODEL_URL,
+          delegate,
+        },
+        outputFaceBlendshapes: true,
+        outputFacialTransformationMatrixes: true,
+        runningMode: runningMode,
+        numFaces: maxFaces,
+        minFaceDetectionConfidence: minConf,
+        minFacePresenceConfidence: minConf,
+        minTrackingConfidence: minConf,
+      });
+
+      const detector = await FaceDetector.createFromOptions(filesetResolver, {
+        baseOptions: {
+          modelAssetPath: DETECTOR_MODEL_URL,
+          delegate,
+        },
+        runningMode: runningMode,
+        minDetectionConfidence: Math.max(0.1, minConf),
+      });
+
+      return { landmarker, detector };
+    }
+
+    try {
+      const models = await createWithDelegate("GPU");
+      faceLandmarker = models.landmarker;
+      faceDetector = models.detector;
+    } catch (gpuError) {
+      console.warn("GPU delegate unavailable, falling back to CPU:", gpuError);
+      const models = await createWithDelegate("CPU");
+      faceLandmarker = models.landmarker;
+      faceDetector = models.detector;
+    }
+
+    statusBadge.textContent = "MediaPipe 準備完了 (深層認識モデル読込中...)";
+    statusBadge.className = "badge ready";
+    webcamBtn.disabled = false;
+    if (addCameraBtn) addCameraBtn.disabled = false;
+    if (externalCamToggleBtn) externalCamToggleBtn.disabled = false;
+    imageUpload.disabled = false;
+
+    if (externalCamUrlInput) {
+      try {
+        const lastExtUrl = localStorage.getItem("emotiongraph_last_ext_cam_url");
+        if (lastExtUrl) externalCamUrlInput.value = lastExtUrl;
+      } catch {
+        // Ignore storage access errors
+      }
+    }
+
+    await loadSamplesFromServer();
+    if (typeof refreshCameraDevices === "function") {
+      refreshCameraDevices();
+    }
+
+    // Load 128-D ResNet-34 FaceRecognitionNet asynchronously for deep neural identity matching
+    deepNetLoadPromise = loadDeepRecognitionNet();
+  } catch (err) {
+    console.error("Failed to initialize MediaPipe models:", err);
+    statusBadge.textContent = "モデル読込エラー";
+    statusBadge.className = "badge error";
+    telemetrySummary.textContent = `初期化エラー: ${err.message || err}`;
+  }
+}
+
+async function loadDeepRecognitionNet() {
+  try {
+    const mod = await import(
+      "https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.12/dist/face-api.esm.js"
+    );
+    faceApi = mod;
+    const MODEL_URI = "https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.12/model";
+    const [recRes, exprRes, ssdRes, lm68Res] = await Promise.allSettled([
+      faceApi.nets.faceRecognitionNet.loadFromUri(MODEL_URI),
+      faceApi.nets.faceExpressionNet.loadFromUri(MODEL_URI),
+      faceApi.nets.ssdMobilenetv1.loadFromUri(MODEL_URI),
+      faceApi.nets.faceLandmark68Net.loadFromUri(MODEL_URI),
+    ]);
+    deepNetReady = recRes.status === "fulfilled";
+    expressionNetReady = exprRes.status === "fulfilled";
+    ssdNetReady = ssdRes.status === "fulfilled";
+    landmark68NetReady = lm68Res.status === "fulfilled";
+
+    if (deepNetReady && expressionNetReady && ssdNetReady) {
+      statusBadge.textContent = "全AIモデル準備完了 (MediaPipe + SSD横顔 + ResNet + 感情CNN)";
+      detectorSourceEl.textContent = "MP + SSD横顔 + ResNet-128D + EmotionCNN";
+    } else if (deepNetReady && expressionNetReady) {
+      statusBadge.textContent = "全AIモデル準備完了 (MediaPipe + ResNet + 感情CNN)";
+      detectorSourceEl.textContent = "MP + ResNet-128D + EmotionCNN";
+    } else if (deepNetReady) {
+      statusBadge.textContent = ssdNetReady
+        ? "全AIモデル準備完了 (MediaPipe + SSD横顔 + 128D ResNet)"
+        : "全AIモデル準備完了 (MediaPipe + 128D ResNet + FACS感情)";
+      detectorSourceEl.textContent = ssdNetReady
+        ? "MP + SSD横顔 + ResNet-128D + FACS"
+        : "MP + ResNet-128D + FACS";
+    } else if (expressionNetReady || ssdNetReady) {
+      statusBadge.textContent = "モデル準備完了 (MediaPipe + SSD/HOG + 感情CNN)";
+      detectorSourceEl.textContent = `MP${ssdNetReady ? " + SSD横顔" : ""} + HOG${expressionNetReady ? " + EmotionCNN" : " + FACS"}`;
+    } else {
+      throw new Error("Neural weights unavailable");
+    }
+  } catch (err) {
+    console.warn("Deep neural nets fallback to Aligned HOG + FACS Emotion:", err);
+    statusBadge.textContent = "モデル準備完了 (MediaPipe + HOG + FACS感情)";
+    detectorSourceEl.textContent = "MP + HOG + FACS";
+  }
+}
+
+initModels();
+
+// Sliders & Controls
+confidenceSlider.addEventListener("input", async () => {
+  const minConf = parseFloat(confidenceSlider.value);
+  confidenceVal.textContent = minConf.toFixed(2);
+  if (faceLandmarker) {
+    await faceLandmarker.setOptions({
+      minFaceDetectionConfidence: minConf,
+      minFacePresenceConfidence: minConf,
+      minTrackingConfidence: minConf,
+    });
+  }
+  if (faceDetector) {
+    await faceDetector.setOptions({
+      minDetectionConfidence: Math.max(0.1, minConf),
+    });
+  }
+});
+
+thresholdSlider.addEventListener("input", () => {
+  thresholdVal.textContent = `${thresholdSlider.value}%`;
+});
+
+maxFacesSelect.addEventListener("change", async () => {
+  const maxFaces = parseInt(maxFacesSelect.value, 10) || 50;
+  if (faceLandmarker) {
+    await faceLandmarker.setOptions({ numFaces: maxFaces });
+  }
+});
+
+// 2. Server Persistence Helpers
+async function loadSamplesFromServer() {
+  try {
+    const res = await fetch("/api/samples");
+    if (res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data)) {
+        // Keep only samples that have appearance features (v2+) so old geometry-only samples don't misidentify people
+        const validSamples = data.filter((s) => s.version >= 2 && s.upperAppearance);
+        capturedSamples.splice(0, capturedSamples.length, ...validSamples);
+        invalidatePrototypeCache();
+        if (validSamples.length !== data.length) {
+          syncSamplesToServer();
+        }
+        renderDatasetList();
+      }
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+async function syncSamplesToServer() {
+  try {
+    await fetch("/api/samples", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(capturedSamples, null, 2),
+    });
+  } catch {
+    // Ignore
+  }
+}
+
+// ============================================================================
+// 3. FACE ALIGNMENT, MASK vs NO-MASK CLASSIFIER & APPEARANCE DESCRIPTORS
+// ============================================================================
+
+/**
+ * Computes unified eye-center coordinates from MediaPipe 478 landmarks
+ * so mesh-478, SSD-68, and BlazeFace share identical crop framing.
+ */
+function getMeshEyeCenters(lm) {
+  if (!lm || lm.length < 387) return null;
+  const rEye = {
+    x: (lm[33].x + lm[133].x) / 2,
+    y: (lm[159].y + lm[145].y) / 2,
+    z: ((lm[33].z || 0) + (lm[133].z || 0)) / 2,
+  };
+  const lEye = {
+    x: (lm[263].x + lm[362].x) / 2,
+    y: (lm[386].y + lm[374].y) / 2,
+    z: ((lm[263].z || 0) + (lm[362].z || 0)) / 2,
+  };
+  return { rEye, lEye };
+}
+
+/**
+ * Computes normalized [0..1] eye-center coordinates from face-api 68 landmarks.
+ */
+function getLandmarks68EyeCenters(positions, normW, normH) {
+  if (!positions || positions.length < 48 || !normW || !normH) return null;
+  let rx = 0, ry = 0, lx = 0, ly = 0;
+  for (let i = 36; i <= 41; i++) {
+    rx += positions[i].x;
+    ry += positions[i].y;
+  }
+  for (let i = 42; i <= 47; i++) {
+    lx += positions[i].x;
+    ly += positions[i].y;
+  }
+  return {
+    rEye: { x: rx / 6 / normW, y: ry / 6 / normH, z: 0 },
+    lEye: { x: lx / 6 / normW, y: ly / 6 / normH, z: 0 },
+  };
+}
+
+/**
+ * Estimates horizontal yaw angle (degrees, -88..+88) and profile flags
+ * across MediaPipe 478-mesh, SSD-68 landmarks, and BlazeFace keypoints.
+ */
+function estimateFacePose(source, landmarks478, landmarks68, keypoints, bbox, srcW, srcH) {
+  let yawDeg = 0;
+  const bw = Math.max(1e-4, (bbox?.xMax ?? 1) - (bbox?.xMin ?? 0));
+  const bh = Math.max(1e-4, (bbox?.yMax ?? 1) - (bbox?.yMin ?? 0));
+  const aspect = srcW && srcH ? srcW / srcH : 1;
+
+  if (source === "mesh-478" && landmarks478 && landmarks478.length >= 455) {
+    const nose = landmarks478[1];
+    const rCheek = landmarks478[234];
+    const lCheek = landmarks478[454];
+    const cheekSpan = Math.max(1e-4, Math.abs(lCheek.x - rCheek.x));
+    const cheekMidX = (rCheek.x + lCheek.x) / 2;
+    const ratioYaw = ((nose.x - cheekMidX) / (cheekSpan * 0.5)) * 78;
+
+    const eyeDx = Math.max(1e-4, Math.abs(landmarks478[263].x - landmarks478[33].x));
+    const eyeDz = (landmarks478[263].z || 0) - (landmarks478[33].z || 0);
+    const zYaw = (Math.atan2(eyeDz, eyeDx) * 180) / Math.PI;
+    yawDeg = ratioYaw * 0.65 + zYaw * 0.35;
+  } else if (landmarks68 && landmarks68.length >= 31) {
+    const jawL = landmarks68[0];
+    const jawR = landmarks68[16];
+    const nose = landmarks68[30];
+    const jawSpan = Math.max(1e-4, Math.abs(jawR.x - jawL.x));
+    const jawMid = (jawL.x + jawR.x) / 2;
+    yawDeg = ((nose.x - jawMid) / (jawSpan * 0.5)) * 82;
+
+    // Also check foreshortened 2D eye span relative to box height
+    let rx = 0, lx = 0;
+    for (let i = 36; i <= 41; i++) rx += landmarks68[i].x;
+    for (let i = 42; i <= 47; i++) lx += landmarks68[i].x;
+    const eyeSpanNorm = Math.abs(lx / 6 - rx / 6) * aspect;
+    if (eyeSpanNorm < bh * 0.25 && Math.abs(yawDeg) < 48) {
+      yawDeg = (yawDeg >= 0 ? 1 : -1) * 48;
+    }
+  } else if (keypoints && keypoints.length >= 3) {
+    const rEye = keypoints[0];
+    const lEye = keypoints[1];
+    const nose = keypoints[2];
+    const earR = keypoints[4];
+    const earL = keypoints[5];
+    if (earR && earL && Math.abs(earL.x - earR.x) > 1e-4) {
+      const midX = (earR.x + earL.x) / 2;
+      const span = Math.abs(earL.x - earR.x);
+      yawDeg = ((nose.x - midX) / (span * 0.5)) * 78;
+    } else {
+      const eyeMidX = (rEye.x + lEye.x) / 2;
+      yawDeg = ((nose.x - eyeMidX) / Math.max(1e-4, bw * 0.45)) * 68;
+    }
+  } else if (source === "ssd-profile") {
+    yawDeg = 52;
+  }
+
+  yawDeg = Math.max(-88, Math.min(88, yawDeg));
+  const absYaw = Math.abs(yawDeg);
+  const isProfile = absYaw >= 36;
+  const isExtremeProfile = absYaw >= 54;
+  const poseLabel =
+    absYaw >= 52
+      ? yawDeg > 0
+        ? "横顔(右)"
+        : "横顔(左)"
+      : absYaw >= 30
+        ? "やや横向き"
+        : "正面";
+
+  return { yawDeg, isProfile, isExtremeProfile, poseLabel };
+}
+
+/**
+ * Warps/aligns a detected face onto the 96x96 `alignedCanvas` and 150x150 `deepCropCanvas`.
+ * Uses unified eye centers with yaw-robust bounding-box scale clamping and profile anchor blending
+ * so side profiles (45°-88°) do not over-zoom or spin.
+ */
+function alignFaceToCanvas(sourceElement, rEyeNorm, lEyeNorm, srcW, srcH, bbox = null, yawDeg = 0) {
+  let rEyeX = rEyeNorm.x * srcW;
+  let rEyeY = rEyeNorm.y * srcH;
+  let lEyeX = lEyeNorm.x * srcW;
+  let lEyeY = lEyeNorm.y * srcH;
+
+  if (rEyeX > lEyeX && Math.abs(lEyeY - rEyeY) < Math.abs(lEyeX - rEyeX) * 2) {
+    [rEyeX, lEyeX] = [lEyeX, rEyeX];
+    [rEyeY, lEyeY] = [lEyeY, rEyeY];
+  }
+
+  const eyeMidX = (rEyeX + lEyeX) / 2;
+  const eyeMidY = (rEyeY + lEyeY) / 2;
+  const dx = lEyeX - rEyeX;
+  const dy = lEyeY - rEyeY;
+  const eyeDist2D = Math.hypot(dx, dy) || 1;
+
+  const bboxW = bbox ? Math.max(1, (bbox.xMax - bbox.xMin) * srcW) : eyeDist2D * 2.2;
+  const bboxH = bbox ? Math.max(1, (bbox.yMax - bbox.yMin) * srcH) : eyeDist2D * 2.6;
+  const bboxCx = bbox ? ((bbox.xMin + bbox.xMax) * 0.5) * srcW : eyeMidX;
+  const bboxUpperY = bbox ? (bbox.yMin * srcH + bboxH * 0.38) : eyeMidY;
+
+  // Yaw-robust scale: prevents 4x-10x zoom blow-up when 2D eyeDist shrinks on side profiles
+  const effectiveEyeSpan = Math.max(eyeDist2D, bboxH * 0.36, bboxW * 0.32, 8);
+
+  // Clamp and damp roll rotation on side profiles where eyes overlap horizontally
+  const absYaw = Math.abs(yawDeg || 0);
+  let angle = Math.max(-0.65, Math.min(0.65, Math.atan2(dy, Math.max(1, dx))));
+  if (absYaw > 42) {
+    angle *= Math.max(0, 1 - (absYaw - 42) / 30);
+  }
+
+  // Blend crop anchor from eye midpoint toward face box center for profiles
+  const profileBlendX = absYaw > 25 ? Math.min(0.85, (absYaw - 25) / 40) : 0;
+  const profileBlendY = absYaw > 25 ? Math.min(0.65, (absYaw - 25) / 45) : 0;
+  const anchorX = eyeMidX * (1 - profileBlendX) + bboxCx * profileBlendX;
+  const anchorY = eyeMidY * (1 - profileBlendY) + bboxUpperY * profileBlendY;
+
+  const scale = 27 / effectiveEyeSpan;
+
+  alignedCtx.save();
+  alignedCtx.clearRect(0, 0, 96, 96);
+  alignedCtx.translate(48, 34);
+  alignedCtx.rotate(-angle);
+  alignedCtx.scale(scale, scale);
+  alignedCtx.drawImage(sourceElement, -anchorX, -anchorY);
+  alignedCtx.restore();
+
+  // Also prepare 150x150 crop for Deep ResNet-34 when needed (native ~52px eye span framing)
+  const deepScale = 52 / effectiveEyeSpan;
+  deepCropCtx.save();
+  deepCropCtx.clearRect(0, 0, 150, 150);
+  deepCropCtx.translate(75, 58);
+  deepCropCtx.rotate(-angle);
+  deepCropCtx.scale(deepScale, deepScale);
+  deepCropCtx.drawImage(sourceElement, -anchorX, -anchorY);
+  deepCropCtx.restore();
+}
+
+function getFlippedDeepCropCanvas() {
+  flipDeepCtx.save();
+  flipDeepCtx.clearRect(0, 0, 150, 150);
+  flipDeepCtx.translate(150, 0);
+  flipDeepCtx.scale(-1, 1);
+  flipDeepCtx.drawImage(deepCropCanvas, 0, 0);
+  flipDeepCtx.restore();
+  return flipDeepCanvas;
+}
+
+/**
+ * Lightweight local contrast stretch + subtle unsharp mask for small/distant crowd faces (<75px)
+ * so ResNet-34 gets crisp eye/brow/nose edges instead of blurry upscaled pixels.
+ */
+function enhanceSmallFaceCrop(ctx, w = 150, h = 150) {
+  const img = ctx.getImageData(0, 0, w, h);
+  const d = img.data;
+  const n = w * h;
+  let minY = 255;
+  let maxY = 0;
+
+  for (let i = 0; i < d.length; i += 4) {
+    const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    if (lum < minY) minY = lum;
+    if (lum > maxY) maxY = lum;
+  }
+
+  const range = maxY - minY;
+  const doStretch = range > 24 && range < 210;
+  const scale = doStretch ? 230 / range : 1;
+  const offset = doStretch ? 12 - minY * scale : 0;
+
+  const src = new Uint8ClampedArray(d);
+  const stride = w * 4;
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const idx = y * stride + x * 4;
+      for (let c = 0; c < 3; c++) {
+        const center = src[idx + c];
+        const avgNeighbors =
+          (src[idx - 4 + c] + src[idx + 4 + c] + src[idx - stride + c] + src[idx + stride + c]) *
+          0.25;
+        const sharpened = center + (center - avgNeighbors) * 0.45;
+        const stretched = doStretch ? sharpened * scale + offset : sharpened;
+        d[idx + c] = stretched < 0 ? 0 : stretched > 255 ? 255 : stretched;
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+/**
+ * Pixel + Chromaticity + Lip-Contrast Mask Detector
+ * Accurately determines whether a person is wearing a mask (MASK ON vs NO MASK)
+ * by comparing their own upper-face skin (forehead & periorbital skin) against
+ * their lower face (nose tip, mouth/lips, cheeks, chin) in YCbCr + RGB space.
+ * Dampens false positives on side profiles and dark textured beards/shadows.
+ */
+function detectMaskFromAlignedPixels(imgData, poseInfo = null) {
+  const absYaw = Math.abs(poseInfo?.yawDeg || 0);
+  const data = imgData.data;
+  const w = 96;
+
+  function sampleRegionStats(x0, y0, x1, y1) {
+    let sumR = 0,
+      sumG = 0,
+      sumB = 0;
+    let sumY = 0,
+      sumCb = 0,
+      sumCr = 0;
+    let sumLumSq = 0;
+    let skinPixels = 0;
+    let count = 0;
+
+    for (let y = y0; y < y1; y++) {
+      for (let x = x0; x < x1; x++) {
+        const idx = (y * w + x) * 4;
+        const r = data[idx];
+        const g = data[idx + 1];
+        const b = data[idx + 2];
+
+        const Y = 0.299 * r + 0.587 * g + 0.114 * b;
+        const Cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+        const Cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+
+        sumR += r;
+        sumG += g;
+        sumB += b;
+        sumY += Y;
+        sumCb += Cb;
+        sumCr += Cr;
+        sumLumSq += Y * Y;
+        count++;
+
+        // Human skin chromaticity locus across diverse skin tones
+        const isSkinColor =
+          Cr >= 133 &&
+          Cr <= 182 &&
+          Cb >= 75 &&
+          Cb <= 130 &&
+          r > g * 0.95 &&
+          r > b * 1.05 &&
+          r - b >= 10;
+        if (isSkinColor) skinPixels++;
+      }
+    }
+
+    const n = count || 1;
+    const meanY = sumY / n;
+    const stdY = Math.sqrt(Math.max(0, sumLumSq / n - meanY * meanY));
+    return {
+      r: sumR / n,
+      g: sumG / n,
+      b: sumB / n,
+      Y: meanY,
+      Cb: sumCb / n,
+      Cr: sumCr / n,
+      stdY,
+      skinRatio: skinPixels / n,
+    };
+  }
+
+  // 1) Upper Skin Reference: Forehead center (x: 30..66, y: 8..22) + Upper Cheeks under eyes (y: 40..47)
+  const forehead = sampleRegionStats(30, 8, 66, 22);
+  const upperCheekL = sampleRegionStats(18, 40, 38, 48);
+  const upperCheekR = sampleRegionStats(58, 40, 78, 48);
+
+  const refCr = (forehead.Cr + upperCheekL.Cr + upperCheekR.Cr) / 3;
+  const refCb = (forehead.Cb + upperCheekL.Cb + upperCheekR.Cb) / 3;
+  const refY = (forehead.Y + upperCheekL.Y + upperCheekR.Y) / 3;
+
+  // 2) Lower Face Mask Zone: Nose bridge/tip + Mouth + Lower Cheeks + Chin (x: 24..72, y: 54..88)
+  const lowerFace = sampleRegionStats(24, 54, 72, 88);
+  const noseTipZone = sampleRegionStats(38, 49, 58, 63);
+  const mouthZone = sampleRegionStats(34, 65, 62, 79);
+  const chinZone = sampleRegionStats(34, 80, 62, 92);
+
+  // Cue A: Chromaticity shift between person's own upper skin and lower face
+  const chromaDistLower = Math.hypot(lowerFace.Cr - refCr, lowerFace.Cb - refCb);
+  const chromaDistMouth = Math.hypot(mouthZone.Cr - refCr, mouthZone.Cb - refCb);
+  const lumDiffLower = Math.abs(lowerFace.Y - refY);
+
+  // Cue B: Non-skin ratio in lower face
+  const nonSkinLower = 1 - lowerFace.skinRatio;
+
+  // Cue C: Lip vs Chin redness & oral shadow contrast
+  const mouthToChinColorDiff = Math.hypot(
+    mouthZone.Cr - chinZone.Cr,
+    mouthZone.Cb - chinZone.Cb
+  );
+  const mouthToNoseColorDiff = Math.hypot(
+    mouthZone.Cr - noseTipZone.Cr,
+    mouthZone.Cb - noseTipZone.Cb
+  );
+  const lowerUniformity =
+    mouthToChinColorDiff < 3.2 &&
+    mouthToNoseColorDiff < 3.2 &&
+    mouthZone.stdY < 18;
+
+  // Combine cues into a calibrated Mask Score (0..100)
+  let maskScore = 0;
+
+  if (chromaDistLower > 8.5) maskScore += Math.min(55, (chromaDistLower - 6) * 4.2);
+  if (chromaDistMouth > 9.5) maskScore += Math.min(25, (chromaDistMouth - 7) * 3.0);
+
+  // Textured dark beard/shadow guard vs flat mask fabric
+  const isTexturedBeardOrShadow =
+    lowerFace.Y < 55 &&
+    lowerFace.Cr >= 126 &&
+    lowerFace.Cr <= 145 &&
+    mouthZone.stdY > 16;
+
+  if (lumDiffLower > 32) {
+    const lumContrib = Math.min(35, (lumDiffLower - 25) * 1.1);
+    maskScore += isTexturedBeardOrShadow ? lumContrib * 0.45 : lumContrib;
+  }
+
+  if (upperCheekL.skinRatio > 0.35 || forehead.skinRatio > 0.35) {
+    if (nonSkinLower > 0.55) {
+      const nonSkinContrib = nonSkinLower * 42;
+      maskScore += isTexturedBeardOrShadow ? nonSkinContrib * 0.55 : nonSkinContrib;
+    }
+  } else if (lowerFace.Cr < 131 || lowerFace.Cb > 130) {
+    maskScore += 40;
+  }
+
+  if (lowerUniformity && lumDiffLower > 14) {
+    maskScore += 28;
+  }
+
+  // On side profiles (>=48°), background/ear/hair sit in the lower-face box: dampen & require stronger evidence
+  if (absYaw >= 48) {
+    maskScore *= 0.68;
+  }
+
+  maskScore = Math.max(0, Math.min(100, Math.round(maskScore)));
+  const maskThreshold = absYaw >= 48 ? 64 : 46;
+  const isMasked = maskScore >= maskThreshold;
+
+  return {
+    isMasked,
+    maskScore,
+    confidence: isMasked ? Math.max(60, maskScore) : Math.max(60, 100 - maskScore),
+    statusText: isMasked ? "マスク着用" : "マスクなし",
+  };
+}
+
+/**
+ * Extracts a discriminative Multi-Scale Appearance Descriptor from the aligned 96x96 canvas:
+ * 1. `upperAppearance`: 8x4 spatial grid of 4-orientation HOG + normalized chromaticity + local contrast
+ *    from ONLY the upper half of the face (y = 4..48: forehead, eyebrows, eyes, irises, nose bridge).
+ *    100% immune to masks!
+ * 2. `fullAppearance`: 8x8 spatial grid over the entire aligned face (y = 4..92) for unmasked accuracy.
+ */
+function extractAlignedAppearanceFeatures(imgData) {
+  const data = imgData.data;
+  const w = 96;
+  const h = 96;
+
+  // Convert to grayscale + normalized rg chromaticity
+  const gray = new Float32Array(w * h);
+  const normR = new Float32Array(w * h);
+  const normB = new Float32Array(w * h);
+
+  for (let i = 0; i < w * h; i++) {
+    const r = data[i * 4];
+    const g = data[i * 4 + 1];
+    const b = data[i * 4 + 2];
+    const sum = r + g + b + 1;
+    gray[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+    normR[i] = r / sum;
+    normB[i] = b / sum;
+  }
+
+  function computeZoneDescriptor(yStart, yEnd, cellsX, cellsY) {
+    const cellW = Math.floor(80 / cellsX); // x from 8 to 88
+    const cellH = Math.floor((yEnd - yStart) / cellsY);
+    const features = [];
+
+    // Compute cell luminance means first for lighting-invariant z-score normalization
+    const cellLums = [];
+    for (let cy = 0; cy < cellsY; cy++) {
+      for (let cx = 0; cx < cellsX; cx++) {
+        const x0 = 8 + cx * cellW;
+        const y0 = yStart + cy * cellH;
+        let sumY = 0;
+        let sumR = 0;
+        let sumB = 0;
+        let bins = [0, 0, 0, 0]; // 4 gradient orientations: H, V, Diag1, Diag2
+        let count = 0;
+
+        for (let y = y0; y < y0 + cellH; y++) {
+          for (let x = x0; x < x0 + cellW; x++) {
+            const idx = y * w + x;
+            sumY += gray[idx];
+            sumR += normR[idx];
+            sumB += normB[idx];
+            count++;
+
+            if (x > 1 && x < w - 2 && y > 1 && y < h - 2) {
+              const gx = gray[idx + 1] - gray[idx - 1];
+              const gy = gray[idx + w] - gray[idx - w];
+              const gDiag1 = gray[idx + w + 1] - gray[idx - w - 1];
+              const gDiag2 = gray[idx + w - 1] - gray[idx - w + 1];
+              bins[0] += Math.abs(gx);
+              bins[1] += Math.abs(gy);
+              bins[2] += Math.abs(gDiag1);
+              bins[3] += Math.abs(gDiag2);
+            }
+          }
+        }
+
+        const n = count || 1;
+        const gNorm = Math.hypot(bins[0], bins[1], bins[2], bins[3]) + 1e-4;
+        cellLums.push({
+          meanY: sumY / n,
+          meanR: sumR / n,
+          meanB: sumB / n,
+          hog: bins.map((b) => b / gNorm),
+        });
+      }
+    }
+
+    // Z-score normalize luminance across the zone so lighting brightness/shadows cancel out
+    const avgLum =
+      cellLums.reduce((acc, c) => acc + c.meanY, 0) / (cellLums.length || 1);
+    const stdLum =
+      Math.sqrt(
+        cellLums.reduce((acc, c) => acc + (c.meanY - avgLum) ** 2, 0) /
+          (cellLums.length || 1)
+      ) + 1e-4;
+
+    for (const c of cellLums) {
+      const normLum = ((c.meanY - avgLum) / stdLum) * 0.35;
+      features.push(
+        Number(normLum.toFixed(4)),
+        Number((c.meanR * 2.2).toFixed(4)),
+        Number((c.meanB * 2.2).toFixed(4)),
+        Number((c.hog[0] * 0.55).toFixed(4)),
+        Number((c.hog[1] * 0.55).toFixed(4)),
+        Number((c.hog[2] * 0.55).toFixed(4)),
+        Number((c.hog[3] * 0.55).toFixed(4))
+      );
+    }
+
+    // L2-normalize the entire descriptor vector for cosine similarity matching
+    return l2Normalize(features);
+  }
+
+  // Upper-Face Only: y = 6..48 (Forehead, Eyebrows, Eyes, Irises, Upper Nose Bridge — strictly above any mask!)
+  const upperAppearance = computeZoneDescriptor(6, 48, 8, 5);
+  // Full-Face: y = 6..90
+  const fullAppearance = computeZoneDescriptor(6, 90, 8, 8);
+
+  return { upperAppearance, fullAppearance };
+}
+
+/**
+ * Centers each channel across all spatial cells of an appearance descriptor and L2-normalizes,
+ * eliminating the ~0.90 positive-offset bias between unrelated faces.
+ */
+function centerAppearanceChannels(vec, stride = 7) {
+  if (!vec || vec.length < stride) return vec;
+  const cells = Math.floor(vec.length / stride);
+  const means = new Array(stride).fill(0);
+  for (let c = 0; c < cells; c++) {
+    const base = c * stride;
+    for (let k = 0; k < stride; k++) {
+      means[k] += vec[base + k];
+    }
+  }
+  for (let k = 0; k < stride; k++) {
+    means[k] /= cells || 1;
+  }
+  const out = new Array(vec.length);
+  for (let c = 0; c < cells; c++) {
+    const base = c * stride;
+    for (let k = 0; k < stride; k++) {
+      out[base + k] = vec[base + k] - means[k];
+    }
+  }
+  return l2Normalize(out);
+}
+
+/**
+ * Extracts a 162-D signed-orientation HOG + local contrast descriptor strictly from
+ * the periocular eye+brow band (x = 12..84, y = 14..46) on the aligned 96x96 canvas.
+ */
+function extractPeriocularDescriptor(imgData) {
+  const data = imgData.data;
+  const w = 96;
+  const h = 96;
+  const gray = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    gray[i] = 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
+  }
+
+  const cellsX = 6;
+  const cellsY = 3;
+  const cellW = 12; // x: 12..84
+  const cellH = 10; // y: 14..44
+  const cellStats = [];
+
+  for (let cy = 0; cy < cellsY; cy++) {
+    for (let cx = 0; cx < cellsX; cx++) {
+      const x0 = 12 + cx * cellW;
+      const y0 = 14 + cy * cellH;
+      const bins = [0, 0, 0, 0, 0, 0, 0, 0];
+      let sumY = 0;
+      let count = 0;
+
+      for (let y = y0; y < y0 + cellH; y++) {
+        for (let x = x0; x < x0 + cellW; x++) {
+          const idx = y * w + x;
+          sumY += gray[idx];
+          count++;
+          if (x > 1 && x < w - 2 && y > 1 && y < h - 2) {
+            const gx = gray[idx + 1] - gray[idx - 1];
+            const gy = gray[idx + w] - gray[idx - w];
+            const mag = Math.hypot(gx, gy);
+            if (mag > 1) {
+              const ang = Math.atan2(gy, gx) + Math.PI; // [0, 2π]
+              const bin = Math.min(7, Math.floor((ang / (Math.PI * 2)) * 8));
+              bins[bin] += mag;
+            }
+          }
+        }
+      }
+
+      const bNorm = Math.hypot(...bins) + 1e-4;
+      cellStats.push({
+        meanY: sumY / (count || 1),
+        bins: bins.map((b) => b / bNorm),
+      });
+    }
+  }
+
+  const avgLum = cellStats.reduce((a, c) => a + c.meanY, 0) / (cellStats.length || 1);
+  const stdLum =
+    Math.sqrt(
+      cellStats.reduce((a, c) => a + (c.meanY - avgLum) ** 2, 0) / (cellStats.length || 1)
+    ) + 1e-4;
+
+  const raw = [];
+  for (const c of cellStats) {
+    raw.push(((c.meanY - avgLum) / stdLum) * 0.45);
+    for (let b = 0; b < 8; b++) {
+      raw.push(c.bins[b]);
+    }
+  }
+  return centerAppearanceChannels(raw, 9);
+}
+
+/**
+ * Extracts 3D Craniofacial Bone Proportions from MediaPipe 478 landmarks (above-mask invariant ratios).
+ * Multiplies normalized coordinates by srcW/srcH so proportions stay identical across 16:9, 4:3, and portrait images.
+ */
+function extractBoneProportions(landmarks, srcW = 1, srcH = 1) {
+  if (!landmarks || landmarks.length < 468) return null;
+  const w = srcW || 1;
+  const h = srcH || 1;
+
+  const dist = (i, j) =>
+    Math.hypot(
+      (landmarks[i].x - landmarks[j].x) * w,
+      (landmarks[i].y - landmarks[j].y) * h,
+      (landmarks[i].z - landmarks[j].z) * w * 0.5
+    );
+
+  // Reference scale: outer eye corner distance (#33 to #263)
+  const outerEyeSpan = dist(33, 263) || 1e-4;
+
+  const ratios = [
+    dist(133, 362) / outerEyeSpan, // Inner eye (intercanthal) ratio
+    dist(33, 133) / outerEyeSpan, // Right eye fissure width
+    dist(263, 362) / outerEyeSpan, // Left eye fissure width
+    dist(159, 145) / outerEyeSpan, // Right eye vertical opening
+    dist(386, 374) / outerEyeSpan, // Left eye vertical opening
+    dist(70, 300) / outerEyeSpan, // Outer eyebrow span
+    dist(107, 336) / outerEyeSpan, // Inner eyebrow spacing (glabella)
+    dist(105, 159) / outerEyeSpan, // Right brow-to-eye height
+    dist(334, 386) / outerEyeSpan, // Left brow-to-eye height
+    dist(127, 356) / outerEyeSpan, // Upper temple / cranial width
+    dist(234, 454) / outerEyeSpan, // Cheekbone (zygomatic) width
+    dist(10, 168) / outerEyeSpan, // Forehead top to nasion height
+    dist(168, 6) / outerEyeSpan, // Upper nose bridge segment
+    dist(193, 417) / outerEyeSpan, // Nasal root width
+  ];
+
+  return l2Normalize(ratios);
+}
+
+function l2Normalize(arr) {
+  let sumSq = 0;
+  for (let i = 0; i < arr.length; i++) sumSq += arr[i] * arr[i];
+  const norm = Math.sqrt(sumSq) || 1;
+  const out = new Array(arr.length);
+  for (let i = 0; i < arr.length; i++) out[i] = arr[i] / norm;
+  return out;
+}
+
+function cosineSimilarity(a, b) {
+  if (!a || !b || a.length !== b.length) return null;
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i] * b[i];
+    normA += a[i] * a[i];
+    normB += b[i] * b[i];
+  }
+  const denom = Math.sqrt(normA) * Math.sqrt(normB);
+  return denom > 0 ? dot / denom : 0;
+}
+
+function euclideanDistance(a, b) {
+  if (!a || !b || a.length !== b.length) return null;
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) {
+    const d = a[i] - b[i];
+    sum += d * d;
+  }
+  return Math.sqrt(sum);
+}
+
+// ============================================================================
+// 4. MULTI-PERSON IDENTITY MATCHING (WITH 1-TO-1 LOCK & MASK AWARENESS)
+// ============================================================================
+
+function computeDeepEffectiveDist(descA, descB) {
+  const rawDist = euclideanDistance(descA, descB);
+  if (rawDist === null) return null;
+  const unitDist = euclideanDistance(l2Normalize(descA), l2Normalize(descB));
+  return rawDist * 0.55 + unitDist * 1.35 * 0.45;
+}
+
+/**
+ * Computes similarity (0..100%) between a live detected `faceObj` and a single enrolled `sample`.
+ * Automatically adapts weights for masked faces and side-profile views, uses channel-centered
+ * appearance descriptors, signed-HOG periocular features, and a soft deep-ResNet veto.
+ */
+function computePairSimilarity(faceObj, sample) {
+  const eitherMasked =
+    maskModeCheckbox.checked && (faceObj.maskInfo?.isMasked || sample.isMasked);
+  const eitherProfile = Boolean(faceObj.pose?.isProfile || sample.isProfile);
+  const extremeProfile = Boolean(
+    faceObj.pose?.isExtremeProfile || Math.abs(sample.yawDeg || 0) >= 54
+  );
+  const isSmallFace = Boolean(faceObj.facePx && faceObj.facePx < 50);
+
+  let weightedScore = 0;
+  let totalWeight = 0;
+  let deepSimVal = null;
+
+  // 1) Deep 128-D ResNet-34 Face Recognition Embedding (raw + L2-unit blended, plus mirrored check)
+  if (faceObj.deepDescriptor && sample.deepDescriptor) {
+    let bestDist = computeDeepEffectiveDist(faceObj.deepDescriptor, sample.deepDescriptor);
+    if (bestDist !== null && sample.flippedDeepDescriptor) {
+      const flipDist = computeDeepEffectiveDist(
+        faceObj.deepDescriptor,
+        sample.flippedDeepDescriptor
+      );
+      if (flipDist !== null) {
+        bestDist = Math.min(bestDist, flipDist + 0.015);
+      }
+    }
+    if (bestDist !== null) {
+      const baseD0 = eitherProfile ? 0.63 : eitherMasked ? 0.60 : 0.575;
+      const d0 = isSmallFace ? baseD0 + 0.025 : baseD0;
+      const k = eitherProfile ? 10.0 : eitherMasked ? 10.5 : 12.5;
+      deepSimVal = 100 / (1 + Math.exp(k * (bestDist - d0)));
+      const w = eitherProfile
+        ? extremeProfile
+          ? 0.96
+          : 0.95
+        : isSmallFace && !eitherMasked
+          ? 0.92
+          : eitherMasked
+            ? 0.60
+            : 0.88;
+      weightedScore += deepSimVal * w;
+      totalWeight += w;
+    }
+  }
+
+  // 2) Signed-HOG Periocular Descriptor (v3+, strictly eye + brow region)
+  if (!eitherProfile && faceObj.periocularDescriptor && sample.periocularDescriptor) {
+    const cos = cosineSimilarity(faceObj.periocularDescriptor, sample.periocularDescriptor);
+    if (cos !== null) {
+      const periSim = Math.max(0, Math.min(100, ((cos - 0.15) / 0.75) * 100));
+      const w = eitherMasked ? 0.18 : 0.04;
+      weightedScore += periSim * w;
+      totalWeight += w;
+    }
+  }
+
+  // 3) Channel-Centered Upper-Face Aligned HOG + Chromaticity
+  if (faceObj.upperAppearance && sample.upperAppearance) {
+    const faceUpper =
+      faceObj._upperCentered ||
+      (faceObj._upperCentered = centerAppearanceChannels(faceObj.upperAppearance, 7));
+    const sampleUpper =
+      sample._upperCentered ||
+      (sample._upperCentered = centerAppearanceChannels(sample.upperAppearance, 7));
+    const cos = cosineSimilarity(faceUpper, sampleUpper);
+    if (cos !== null) {
+      const upperSim = Math.max(0, Math.min(100, ((cos - 0.15) / 0.75) * 100));
+      const w = eitherProfile ? 0.05 : eitherMasked ? 0.16 : 0.03;
+      weightedScore += upperSim * w;
+      totalWeight += w;
+    }
+  }
+
+  // 4) Channel-Centered Full-Face Aligned HOG + Chromaticity (frontal unmasked only)
+  if (!eitherMasked && !eitherProfile && faceObj.fullAppearance && sample.fullAppearance) {
+    const faceFull =
+      faceObj._fullCentered ||
+      (faceObj._fullCentered = centerAppearanceChannels(faceObj.fullAppearance, 7));
+    const sampleFull =
+      sample._fullCentered ||
+      (sample._fullCentered = centerAppearanceChannels(sample.fullAppearance, 7));
+    const cos = cosineSimilarity(faceFull, sampleFull);
+    if (cos !== null) {
+      const fullSim = Math.max(0, Math.min(100, ((cos - 0.15) / 0.75) * 100));
+      const w = 0.03;
+      weightedScore += fullSim * w;
+      totalWeight += w;
+    }
+  }
+
+  // 5) Aspect-Ratio-Corrected 3D Craniofacial Bone Proportions (frontal/near-frontal only)
+  if (!eitherProfile && faceObj.boneRatios && sample.boneRatios) {
+    const dist = euclideanDistance(faceObj.boneRatios, sample.boneRatios);
+    if (dist !== null) {
+      const boneSim = Math.max(0, Math.min(100, (1 - (dist - 0.008) / 0.06) * 100));
+      const aspectMismatch = Boolean(faceObj.aspectFixed) !== Boolean(sample.aspectFixed);
+      const baseW = eitherMasked ? 0.06 : 0.02;
+      const w = aspectMismatch ? baseW * 0.45 : baseW;
+      weightedScore += boneSim * w;
+      totalWeight += w;
+    }
+  }
+
+  if (totalWeight === 0) return 0;
+  let score = weightedScore / totalWeight;
+
+  // Soft Deep ResNet Veto: prevent HOG/bone from overriding a clear ResNet rejection
+  if (deepSimVal !== null && deepSimVal < 32) {
+    score = Math.min(score, deepSimVal + 12);
+  }
+
+  return score;
+}
+
+function averageFeatureVectors(vectors, preserveNorm = false, weights = null) {
+  if (!vectors.length) return null;
+  const len = vectors[0].length;
+  const sum = new Array(len).fill(0);
+  let normSum = 0;
+  let weightSum = 0;
+  for (let idx = 0; idx < vectors.length; idx++) {
+    const v = vectors[idx];
+    const w = weights && weights[idx] !== undefined ? weights[idx] : 1;
+    let sq = 0;
+    for (let i = 0; i < len; i++) {
+      sum[i] += v[i] * w;
+      sq += v[i] * v[i];
+    }
+    normSum += Math.sqrt(sq) * w;
+    weightSum += w;
+  }
+  const denom = weightSum || 1;
+  const avg = sum.map((x) => x / denom);
+  if (!preserveNorm) {
+    return l2Normalize(avg);
+  }
+  const avgMag = normSum / denom;
+  let curSq = 0;
+  for (let i = 0; i < len; i++) curSq += avg[i] * avg[i];
+  const curNorm = Math.sqrt(curSq) || 1;
+  const scale = avgMag / curNorm;
+  for (let i = 0; i < len; i++) avg[i] *= scale;
+  return avg;
+}
+
+function buildPrototypeFromSubset(subset) {
+  if (!subset || subset.length === 0) return null;
+  const deepVecs = subset.map((s) => s.deepDescriptor).filter(Boolean);
+  const flipVecs = subset.map((s) => s.flippedDeepDescriptor).filter(Boolean);
+  const periVecs = subset.map((s) => s.periocularDescriptor).filter(Boolean);
+  const upperVecs = subset
+    .map((s) => s._upperCentered || (s.upperAppearance ? centerAppearanceChannels(s.upperAppearance, 7) : null))
+    .filter(Boolean);
+  const fullVecs = subset
+    .map((s) => s._fullCentered || (s.fullAppearance ? centerAppearanceChannels(s.fullAppearance, 7) : null))
+    .filter(Boolean);
+  const fixedBones = subset.filter((s) => s.aspectFixed && s.boneRatios).map((s) => s.boneRatios);
+  const anyBones = fixedBones.length ? fixedBones : subset.map((s) => s.boneRatios).filter(Boolean);
+
+  return {
+    isMasked: subset.every((s) => s.isMasked),
+    isProfile: subset.every((s) => s.isProfile),
+    aspectFixed: fixedBones.length > 0,
+    deepDescriptor: deepVecs.length ? averageFeatureVectors(deepVecs, true) : null,
+    flippedDeepDescriptor: flipVecs.length ? averageFeatureVectors(flipVecs, true) : null,
+    periocularDescriptor: periVecs.length ? averageFeatureVectors(periVecs, false) : null,
+    upperAppearance: upperVecs.length ? averageFeatureVectors(upperVecs, false) : null,
+    _upperCentered: upperVecs.length ? averageFeatureVectors(upperVecs, false) : null,
+    fullAppearance: fullVecs.length ? averageFeatureVectors(fullVecs, false) : null,
+    _fullCentered: fullVecs.length ? averageFeatureVectors(fullVecs, false) : null,
+    boneRatios: anyBones.length ? averageFeatureVectors(anyBones, false) : null,
+  };
+}
+
+function buildPersonPrototype(samples) {
+  const masked = samples.filter((s) => s.isMasked);
+  const unmasked = samples.filter((s) => !s.isMasked);
+  return {
+    all: buildPrototypeFromSubset(samples),
+    masked: masked.length ? buildPrototypeFromSubset(masked) : null,
+    unmasked: unmasked.length ? buildPrototypeFromSubset(unmasked) : null,
+  };
+}
+
+/**
+ * Optimal 1-to-1 Hungarian (Kuhn-Munkres) maximum-weight assignment for rectangular M x N matrices.
+ * Returns an array `assignedColForRow` of length M where each entry is column index or -1.
+ */
+function solveHungarianMax(matrix) {
+  const rows = matrix.length;
+  const cols = rows > 0 ? matrix[0].length : 0;
+  if (rows === 0 || cols === 0) return new Array(rows).fill(-1);
+
+  const k = Math.max(rows, cols);
+  let maxVal = 0;
+  for (let i = 0; i < rows; i++) {
+    for (let j = 0; j < cols; j++) {
+      if (matrix[i][j] > maxVal) maxVal = matrix[i][j];
+    }
+  }
+
+  const u = new Float64Array(k + 1);
+  const v = new Float64Array(k + 1);
+  const p = new Int32Array(k + 1);
+  const way = new Int32Array(k + 1);
+
+  for (let i = 1; i <= k; i++) {
+    p[0] = i;
+    let j0 = 0;
+    const minv = new Float64Array(k + 1);
+    minv.fill(Infinity);
+    const used = new Uint8Array(k + 1);
+
+    do {
+      used[j0] = 1;
+      const i0 = p[j0];
+      let delta = Infinity;
+      let j1 = 0;
+      for (let j = 1; j <= k; j++) {
+        if (!used[j]) {
+          const val = i0 <= rows && j <= cols ? maxVal - matrix[i0 - 1][j - 1] : maxVal;
+          const cur = val - u[i0] - v[j];
+          if (cur < minv[j]) {
+            minv[j] = cur;
+            way[j] = j0;
+          }
+          if (minv[j] < delta) {
+            delta = minv[j];
+            j1 = j;
+          }
+        }
+      }
+      for (let j = 0; j <= k; j++) {
+        if (used[j]) {
+          u[p[j]] += delta;
+          v[j] -= delta;
+        } else {
+          minv[j] -= delta;
+        }
+      }
+      j0 = j1;
+    } while (p[j0] !== 0);
+
+    do {
+      const j1 = way[j0];
+      p[j0] = p[j1];
+      j0 = j1;
+    } while (j0 !== 0);
+  }
+
+  const result = new Array(rows).fill(-1);
+  for (let j = 1; j <= cols; j++) {
+    if (p[j] >= 1 && p[j] <= rows) {
+      result[p[j] - 1] = j - 1;
+    }
+  }
+  return result;
+}
+
+function getCachedPeopleAndPrototypes() {
+  if (cachedPrototypes) return cachedPrototypes;
+  const peopleMap = new Map();
+  for (const s of capturedSamples) {
+    if (!peopleMap.has(s.person)) {
+      peopleMap.set(s.person, []);
+    }
+    peopleMap.get(s.person).push(s);
+  }
+  const personNames = Array.from(peopleMap.keys());
+  const prototypes = new Map();
+  for (const pName of personNames) {
+    prototypes.set(pName, buildPersonPrototype(peopleMap.get(pName)));
+  }
+  cachedPrototypes = { peopleMap, personNames, prototypes };
+  return cachedPrototypes;
+}
+
+/**
+ * Matches ALL faces in the current frame against all enrolled people.
+ * - Uses cached per-person prototypes + best-sample fusion.
+ * - Uses optimal Hungarian assignment when 1-to-1 person lock is enabled.
+ * - Applies ambiguity-margin guard, video temporal score EMA & hysteresis.
+ */
+function assignIdentitiesToAllFaces(faces, isVideo = false) {
+  const minThreshold = parseInt(thresholdSlider.value, 10) || 55;
+  const { peopleMap, personNames, prototypes } = getCachedPeopleAndPrototypes();
+  registeredPeopleCountEl.textContent = personNames.length;
+
+  if (personNames.length === 0) {
+    for (const f of faces) {
+      f.recognition = {
+        name: "未登録",
+        similarity: 0,
+        matched: false,
+        allScores: [],
+      };
+    }
+    return;
+  }
+
+  // Build score matrix: faces[i] vs personNames[j]
+  const scoreMatrix = faces.map((face) => {
+    const isFaceMasked = Boolean(face.maskInfo?.isMasked);
+    return personNames.map((pName) => {
+      const samples = peopleMap.get(pName);
+      const scores = samples
+        .map((s) => computePairSimilarity(face, s))
+        .sort((a, b) => b - a);
+      const bestMatch =
+        scores.length >= 2
+          ? Math.max(scores[0] * 0.82 + scores[1] * 0.18, scores[0] - 3)
+          : scores[0] || 0;
+
+      const protoGroup = prototypes.get(pName);
+      const proto =
+        (isFaceMasked ? protoGroup?.masked : protoGroup?.unmasked) || protoGroup?.all;
+      const centroidScore = proto ? computePairSimilarity(face, proto) : null;
+
+      let combined =
+        centroidScore !== null
+          ? Math.max(bestMatch, centroidScore * 0.92 + bestMatch * 0.08)
+          : bestMatch;
+
+      // Video temporal EMA smoothing per (track, person)
+      if (isVideo && face.track) {
+        if (!face.track.personScoreEma) {
+          face.track.personScoreEma = Object.create(null);
+        }
+        const prev = face.track.personScoreEma[pName];
+        combined = prev !== undefined ? prev * 0.55 + combined * 0.45 : combined;
+        face.track.personScoreEma[pName] = combined;
+      }
+
+      return { person: pName, score: Math.round(combined) };
+    });
+  });
+
+  // Save sorted breakdown per face & apply ambiguity-margin guard against close ties
+  faces.forEach((f, i) => {
+    const sorted = [...scoreMatrix[i]].sort((a, b) => b.score - a.score);
+    if (sorted.length >= 2) {
+      const gap = sorted[0].score - sorted[1].score;
+      if (gap < 5 && sorted[0].score < minThreshold + 8) {
+        const penalized = Math.max(0, Math.round(sorted[0].score - (5 - gap) * 0.9));
+        sorted[0] = { ...sorted[0], score: penalized };
+        const entry = scoreMatrix[i].find((e) => e.person === sorted[0].person);
+        if (entry) entry.score = penalized;
+      }
+    }
+    f.allScores = sorted;
+  });
+
+  if (uniqueMatchCheckbox.checked && faces.length > 1) {
+    // Optimal 1-to-1 Hungarian Assignment (threshold-gated so sub-threshold pairs never steal)
+    const weightMatrix = faces.map((face, i) =>
+      scoreMatrix[i].map((entry) => {
+        const isLocked = isVideo && face.track?.lockedPerson === entry.person;
+        const effectiveThreshold = isLocked ? Math.max(40, minThreshold - 5) : minThreshold;
+        if (entry.score < effectiveThreshold) return 0;
+        return isLocked ? entry.score + 3 : entry.score;
+      })
+    );
+
+    const assignedCols = solveHungarianMax(weightMatrix);
+    for (let i = 0; i < faces.length; i++) {
+      const col = assignedCols[i];
+      if (col >= 0 && weightMatrix[i][col] > 0) {
+        const entry = scoreMatrix[i][col];
+        faces[i].recognition = {
+          name: entry.person,
+          similarity: entry.score,
+          matched: true,
+          allScores: faces[i].allScores,
+        };
+        if (isVideo && faces[i].track) {
+          faces[i].track.lockedPerson = entry.person;
+          faces[i].track.lockedScore = entry.score;
+        }
+      } else {
+        const best = faces[i].allScores[0] || { person: "不明", score: 0 };
+        faces[i].recognition = {
+          name: "不明",
+          similarity: best.score,
+          matched: false,
+          allScores: faces[i].allScores,
+        };
+        if (isVideo && faces[i].track) {
+          faces[i].track.lockedPerson = null;
+          faces[i].track.lockedScore = 0;
+        }
+      }
+    }
+  } else {
+    // Independent assignment with temporal hysteresis on video
+    for (let i = 0; i < faces.length; i++) {
+      const sorted = faces[i].allScores;
+      let chosen = sorted[0] || { person: "不明", score: 0 };
+      const locked = isVideo ? faces[i].track?.lockedPerson : null;
+
+      if (locked) {
+        const lockedEntry = sorted.find((e) => e.person === locked);
+        if (
+          lockedEntry &&
+          lockedEntry.score >= Math.max(40, minThreshold - 5) &&
+          chosen.person !== locked &&
+          chosen.score < lockedEntry.score + 5
+        ) {
+          chosen = lockedEntry;
+        }
+      }
+
+      const effThreshold =
+        locked && chosen.person === locked ? Math.max(40, minThreshold - 5) : minThreshold;
+      const matched = chosen.score >= effThreshold;
+      faces[i].recognition = {
+        name: matched ? chosen.person : "不明",
+        similarity: chosen.score,
+        matched,
+        allScores: sorted,
+      };
+      if (isVideo && faces[i].track) {
+        faces[i].track.lockedPerson = matched ? chosen.person : null;
+        faces[i].track.lockedScore = matched ? chosen.score : 0;
+      }
+    }
+  }
+}
+
+// ============================================================================
+// 5. HYBRID EMOTION RECOGNITION ENGINE (52-FACS BLENDSHAPES + DEEP CNN)
+// ============================================================================
+
+const EMOTION_KEYS = [
+  "happy",
+  "surprised",
+  "angry",
+  "sad",
+  "fearful",
+  "disgusted",
+  "neutral",
+];
+
+const EMOTION_DEFS = {
+  happy: { key: "happy", labelJa: "喜び", labelEn: "Happy", emoji: "😊", color: "#34d399" },
+  surprised: { key: "surprised", labelJa: "驚き", labelEn: "Surprised", emoji: "😲", color: "#38bdf8" },
+  angry: { key: "angry", labelJa: "怒り", labelEn: "Angry", emoji: "😠", color: "#f87171" },
+  sad: { key: "sad", labelJa: "悲しみ", labelEn: "Sad", emoji: "😢", color: "#60a5fa" },
+  fearful: { key: "fearful", labelJa: "恐れ", labelEn: "Fearful", emoji: "😨", color: "#c084fc" },
+  disgusted: { key: "disgusted", labelJa: "嫌悪", labelEn: "Disgusted", emoji: "🤢", color: "#a3e635" },
+  neutral: { key: "neutral", labelJa: "平常", labelEn: "Neutral", emoji: "😐", color: "#cbd5e1" },
+};
+
+function rampScore(val, floor, span) {
+  return Math.max(0, Math.min(1, (val - floor) / span));
+}
+
+function normalizeEmotionMap(rawScores, sharpenPower = 1.0) {
+  const out = {};
+  let sum = 0;
+  for (const k of EMOTION_KEYS) {
+    const val = Math.max(0, rawScores[k] || 0);
+    const shaped = sharpenPower === 1.0 ? val : Math.pow(val, sharpenPower) + 1e-4;
+    out[k] = shaped;
+    sum += shaped;
+  }
+  const denom = sum || 1;
+  for (const k of EMOTION_KEYS) {
+    out[k] /= denom;
+  }
+  return out;
+}
+
+/**
+ * Classifies 7 universal facial emotions from MediaPipe's 52 ARKit Blendshapes (FACS).
+ * When `isMasked` is true, relies solely on periocular upper-face cues (brows, cheeks, eyes).
+ */
+function computeFacsEmotionScores(blendshapes, isMasked) {
+  if (!blendshapes || blendshapes.length === 0) return null;
+
+  const bsMap = Object.create(null);
+  for (let i = 0; i < blendshapes.length; i++) {
+    bsMap[blendshapes[i].categoryName] = blendshapes[i].score;
+  }
+  const bs = (name) => bsMap[name] || 0;
+
+  const smile = (bs("mouthSmileLeft") + bs("mouthSmileRight")) / 2;
+  const cheekSquint = (bs("cheekSquintLeft") + bs("cheekSquintRight")) / 2;
+  const eyeSquint = (bs("eyeSquintLeft") + bs("eyeSquintRight")) / 2;
+  const eyeBlink = (bs("eyeBlinkLeft") + bs("eyeBlinkRight")) / 2;
+  const effectiveSquint = eyeSquint * Math.max(0, 1 - eyeBlink * 0.85);
+  const eyeWide = (bs("eyeWideLeft") + bs("eyeWideRight")) / 2;
+  const browDown = (bs("browDownLeft") + bs("browDownRight")) / 2;
+  const browInnerUp = bs("browInnerUp");
+  const browOuterUp = (bs("browOuterUpLeft") + bs("browOuterUpRight")) / 2;
+  const jawOpen = bs("jawOpen");
+  const mouthFunnel = bs("mouthFunnel");
+  const frown = (bs("mouthFrownLeft") + bs("mouthFrownRight")) / 2;
+  const mouthPress = (bs("mouthPressLeft") + bs("mouthPressRight")) / 2;
+  const mouthStretch = (bs("mouthStretchLeft") + bs("mouthStretchRight")) / 2;
+  const mouthUpperUp = (bs("mouthUpperUpLeft") + bs("mouthUpperUpRight")) / 2;
+  const mouthShrugLower = bs("mouthShrugLower");
+  const mouthShrugUpper = bs("mouthShrugUpper");
+  const noseSneer = (bs("noseSneerLeft") + bs("noseSneerRight")) / 2;
+  const dimple = (bs("mouthDimpleLeft") + bs("mouthDimpleRight")) / 2;
+
+  const raw = {};
+
+  if (!isMasked) {
+    raw.happy =
+      (rampScore(smile, 0.14, 0.46) * 0.78 +
+        rampScore(cheekSquint, 0.12, 0.45) * 0.22 +
+        rampScore(dimple, 0.15, 0.45) * 0.08) *
+      (1 - rampScore(frown, 0.2, 0.25) * 0.6);
+
+    raw.surprised =
+      (rampScore(browInnerUp * 0.5 + browOuterUp * 0.5, 0.16, 0.44) * 0.45 +
+        rampScore(eyeWide, 0.08, 0.34) * 0.3 +
+        rampScore(Math.max(jawOpen, mouthFunnel * 0.85), 0.15, 0.42) * 0.4) *
+      (1 - rampScore(smile, 0.35, 0.35) * 0.65) *
+      (1 - rampScore(browDown, 0.22, 0.3) * 0.75);
+
+    raw.angry =
+      (rampScore(browDown, 0.15, 0.4) * 0.62 +
+        rampScore(effectiveSquint, 0.28, 0.4) * 0.18 +
+        rampScore(Math.max(mouthPress, mouthShrugLower * 0.7, noseSneer * 1.4), 0.12, 0.36) * 0.28) *
+      (1 - rampScore(smile, 0.18, 0.28) * 0.85) *
+      (1 - rampScore(browInnerUp, 0.24, 0.32) * 0.65);
+
+    raw.sad =
+      (rampScore(frown, 0.07, 0.26) * 0.48 +
+        rampScore(browInnerUp, 0.15, 0.42) * 0.34 +
+        rampScore(mouthShrugLower, 0.2, 0.4) * 0.26) *
+      (1 - rampScore(smile, 0.15, 0.25) * 0.9) *
+      (1 - rampScore(jawOpen, 0.18, 0.25) * 0.8) *
+      (1 - rampScore(eyeWide, 0.12, 0.24) * 0.7);
+
+    raw.disgusted =
+      (rampScore(noseSneer, 0.04, 0.2) * 0.42 +
+        rampScore(mouthUpperUp, 0.09, 0.3) * 0.38 +
+        rampScore(mouthShrugUpper, 0.13, 0.34) * 0.22 +
+        rampScore(browDown, 0.15, 0.38) * 0.15) *
+      (1 - rampScore(smile, 0.18, 0.28) * 0.85) *
+      (1 - rampScore(jawOpen, 0.35, 0.3) * 0.5);
+
+    raw.fearful =
+      (rampScore(eyeWide, 0.08, 0.3) * 0.36 +
+        rampScore(browInnerUp, 0.18, 0.4) * 0.32 +
+        rampScore(mouthStretch, 0.09, 0.3) * 0.36 +
+        rampScore(jawOpen, 0.1, 0.34) * 0.16) *
+      (1 - rampScore(smile, 0.2, 0.25) * 0.85) *
+      (1 - rampScore(browOuterUp, 0.35, 0.35) * 0.35);
+  } else {
+    raw.happy =
+      (rampScore(cheekSquint, 0.13, 0.34) * 0.66 +
+        rampScore(effectiveSquint, 0.28, 0.36) * 0.34) *
+      (1 - rampScore(browDown, 0.18, 0.28) * 0.85);
+
+    raw.surprised =
+      (rampScore(browOuterUp, 0.16, 0.4) * 0.44 +
+        rampScore(eyeWide, 0.08, 0.3) * 0.36 +
+        rampScore(browInnerUp, 0.16, 0.4) * 0.25) *
+      (1 - rampScore(browDown, 0.2, 0.28) * 0.8);
+
+    raw.angry =
+      (rampScore(browDown, 0.15, 0.36) * 0.78 +
+        rampScore(effectiveSquint, 0.28, 0.38) * 0.22) *
+      (1 - rampScore(browInnerUp, 0.2, 0.28) * 0.75);
+
+    raw.sad =
+      rampScore(Math.max(0, browInnerUp - browOuterUp * 0.55), 0.15, 0.36) *
+      0.88 *
+      (1 - rampScore(eyeWide, 0.1, 0.22) * 0.8);
+
+    raw.fearful =
+      (rampScore(eyeWide, 0.1, 0.28) * 0.55 +
+        rampScore(browInnerUp, 0.2, 0.36) * 0.45) *
+      (1 - rampScore(browOuterUp, 0.3, 0.32) * 0.5);
+
+    raw.disgusted = 0.01;
+  }
+
+  const maxExpr = Math.max(
+    raw.happy,
+    raw.surprised,
+    raw.angry,
+    raw.sad,
+    raw.disgusted,
+    raw.fearful
+  );
+  raw.neutral =
+    maxExpr < 0.18
+      ? 0.85 - maxExpr * 1.5
+      : Math.max(0.02, 0.45 * (1 - (maxExpr - 0.18) / 0.35));
+
+  return normalizeEmotionMap(raw, 1.5);
+}
+
+/**
+ * Fuses FACS Blendshape probabilities with Deep CNN ExpressionNet scores and applies EMA smoothing.
+ */
+function fuseAndBuildEmotion(facsScores, cnnScores, prevSmoothed, isMasked, isVideo) {
+  if (!facsScores && (!cnnScores || isMasked)) {
+    return {
+      key: "unknown",
+      labelJa: "マスク遮蔽",
+      labelEn: "Masked",
+      emoji: "😷",
+      color: "#94a3b8",
+      confidence: 0,
+      modeLabel: "遮蔽 (ランドマーク外)",
+      breakdown: [],
+      smoothedRaw: null,
+    };
+  }
+
+  const combined = {};
+  let modeLabel = "52点FACS";
+
+  if (!isMasked && facsScores && cnnScores) {
+    modeLabel = "52点FACS + 深層CNN";
+    for (const k of EMOTION_KEYS) {
+      combined[k] = 0.55 * facsScores[k] + 0.45 * (cnnScores[k] || 0);
+    }
+  } else if (!isMasked && cnnScores) {
+    modeLabel = "深層CNN";
+    for (const k of EMOTION_KEYS) {
+      combined[k] = cnnScores[k] || 0;
+    }
+  } else if (isMasked) {
+    modeLabel = "目元FACS (マスク対応)";
+    for (const k of EMOTION_KEYS) {
+      combined[k] = facsScores[k] || 0;
+    }
+  } else {
+    for (const k of EMOTION_KEYS) {
+      combined[k] = facsScores[k] || 0;
+    }
+  }
+
+  const alpha = isVideo && prevSmoothed ? 0.45 : 1.0;
+  const ema = {};
+  for (const k of EMOTION_KEYS) {
+    ema[k] = prevSmoothed
+      ? prevSmoothed[k] * (1 - alpha) + combined[k] * alpha
+      : combined[k];
+  }
+  const smoothed = normalizeEmotionMap(ema, 1.0);
+
+  const breakdown = EMOTION_KEYS.map((k) => ({
+    ...EMOTION_DEFS[k],
+    score: smoothed[k],
+    pct: Math.round(smoothed[k] * 100),
+  })).sort((a, b) => b.score - a.score);
+
+  const top = breakdown[0];
+  return {
+    ...EMOTION_DEFS[top.key],
+    confidence: top.pct,
+    modeLabel,
+    breakdown,
+    smoothedRaw: smoothed,
+  };
+}
+
+// ============================================================================
+// 6. MULTI-SCALE CROWD TILE SCANNER, NMS & TEMPORAL TRACKING PIPELINE (50–100+)
+// ============================================================================
+
+async function ensureRunningMode(targetMode) {
+  if (runningMode === targetMode) return;
+  runningMode = targetMode;
+  await faceLandmarker.setOptions({ runningMode: targetMode });
+  if (faceDetector) {
+    await faceDetector.setOptions({ runningMode: targetMode });
+  }
+}
+
+function generateTileSpecs(cols, rows, overlap = 0.25) {
+  const tw = cols <= 1 ? 1 : 1 / (cols - (cols - 1) * overlap);
+  const th = rows <= 1 ? 1 : 1 / (rows - (rows - 1) * overlap);
+  const stepX = cols <= 1 ? 0 : (1 - tw) / (cols - 1);
+  const stepY = rows <= 1 ? 0 : (1 - th) / (rows - 1);
+  const specs = [];
+
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      specs.push({
+        c,
+        r,
+        cols,
+        rows,
+        x: Math.min(1 - tw, c * stepX),
+        y: Math.min(1 - th, r * stepY),
+        w: tw,
+        h: th,
+      });
+    }
+  }
+  return specs;
+}
+
+function computeLandmarkBbox(lm) {
+  let minX = 1,
+    minY = 1,
+    maxX = 0,
+    maxY = 0;
+  for (let i = 0; i < lm.length; i++) {
+    const pt = lm[i];
+    if (pt.x < minX) minX = pt.x;
+    if (pt.y < minY) minY = pt.y;
+    if (pt.x > maxX) maxX = pt.x;
+    if (pt.y > maxY) maxY = pt.y;
+  }
+  return { xMin: minX, yMin: minY, xMax: maxX, yMax: maxY };
+}
+
+function isDuplicateFace(bboxA, rEyeA, lEyeA, bboxB, rEyeB, lEyeB) {
+  const wA = Math.max(1e-5, bboxA.xMax - bboxA.xMin);
+  const hA = Math.max(1e-5, bboxA.yMax - bboxA.yMin);
+  const wB = Math.max(1e-5, bboxB.xMax - bboxB.xMin);
+  const hB = Math.max(1e-5, bboxB.yMax - bboxB.yMin);
+
+  const ix0 = Math.max(bboxA.xMin, bboxB.xMin);
+  const iy0 = Math.max(bboxA.yMin, bboxB.yMin);
+  const ix1 = Math.min(bboxA.xMax, bboxB.xMax);
+  const iy1 = Math.min(bboxA.yMax, bboxB.yMax);
+
+  if (ix1 > ix0 && iy1 > iy0) {
+    const interArea = (ix1 - ix0) * (iy1 - iy0);
+    const areaA = wA * hA;
+    const areaB = wB * hB;
+    const union = areaA + areaB - interArea;
+    const iou = union > 0 ? interArea / union : 0;
+    const ioMin = interArea / Math.min(areaA, areaB);
+    if (iou > 0.35 || ioMin > 0.58) return true;
+  }
+
+  const cxA = (bboxA.xMin + bboxA.xMax) / 2;
+  const cyA = (bboxA.yMin + bboxA.yMax) / 2;
+  const cxB = (bboxB.xMin + bboxB.xMax) / 2;
+  const cyB = (bboxB.yMin + bboxB.yMax) / 2;
+  const minSide = Math.min(Math.min(wA, hA), Math.min(wB, hB));
+  if (Math.hypot(cxA - cxB, cyA - cyB) < minSide * 0.45) {
+    return true;
+  }
+
+  if (rEyeA && lEyeA && rEyeB && lEyeB) {
+    const eyeMidAx = (rEyeA.x + lEyeA.x) / 2;
+    const eyeMidAy = (rEyeA.y + lEyeA.y) / 2;
+    const eyeMidBx = (rEyeB.x + lEyeB.x) / 2;
+    const eyeMidBy = (rEyeB.y + lEyeB.y) / 2;
+    const eyeDistA = Math.hypot(lEyeA.x - rEyeA.x, lEyeA.y - rEyeA.y);
+    const eyeDistB = Math.hypot(lEyeB.x - rEyeB.x, lEyeB.y - rEyeB.y);
+    const minEyeDist = Math.min(eyeDistA, eyeDistB);
+    if (minEyeDist > 0 && Math.hypot(eyeMidAx - eyeMidBx, eyeMidAy - eyeMidBy) < minEyeDist * 0.55) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function mergeMeshCandidates(candidates, incomingList, maxFaces) {
+  for (const cand of incomingList) {
+    if (candidates.length >= maxFaces) break;
+    const dup = candidates.some((existing) =>
+      isDuplicateFace(
+        existing.bbox,
+        existing.rEye,
+        existing.lEye,
+        cand.bbox,
+        cand.rEye,
+        cand.lEye
+      )
+    );
+    if (!dup) {
+      candidates.push(cand);
+    }
+  }
+}
+
+function collectMeshCandidatesFromResult(lmResults) {
+  const meshFaces = lmResults?.faceLandmarks || [];
+  const out = [];
+  for (let i = 0; i < meshFaces.length; i++) {
+    const lm = meshFaces[i];
+    if (!lm || lm.length < 387) continue;
+    const eyes = getMeshEyeCenters(lm);
+    if (!eyes) continue;
+    out.push({
+      landmarks: lm,
+      blendshapes: lmResults.faceBlendshapes?.[i]?.categories || [],
+      bbox: computeLandmarkBbox(lm),
+      rEye: eyes.rEye,
+      lEye: eyes.lEye,
+    });
+  }
+  return out;
+}
+
+function detectOnTile(sourceElement, width, height, tile) {
+  const sx = Math.max(0, Math.floor(tile.x * width));
+  const sy = Math.max(0, Math.floor(tile.y * height));
+  const sw = Math.max(1, Math.min(width - sx, Math.floor(tile.w * width)));
+  const sh = Math.max(1, Math.min(height - sy, Math.floor(tile.h * height)));
+
+  const scale = Math.min(1, 960 / Math.max(sw, sh));
+  const dstW = Math.max(1, Math.round(sw * scale));
+  const dstH = Math.max(1, Math.round(sh * scale));
+
+  if (tileCanvas.width !== dstW) tileCanvas.width = dstW;
+  if (tileCanvas.height !== dstH) tileCanvas.height = dstH;
+
+  tileCtx.clearRect(0, 0, dstW, dstH);
+  tileCtx.drawImage(sourceElement, sx, sy, sw, sh, 0, 0, dstW, dstH);
+
+  const res = faceLandmarker.detect(tileCanvas);
+  const meshFaces = res?.faceLandmarks || [];
+  const tileX = sx / width;
+  const tileY = sy / height;
+  const tileW = sw / width;
+  const tileH = sh / height;
+
+  const remapped = [];
+  for (let i = 0; i < meshFaces.length; i++) {
+    const lm = meshFaces[i];
+    if (!lm || lm.length < 387) continue;
+
+    const tBox = computeLandmarkBbox(lm);
+    const clippedAtInteriorSeam =
+      (tile.c > 0 && tBox.xMin < 0.015) ||
+      (tile.c < tile.cols - 1 && tBox.xMax > 0.985) ||
+      (tile.r > 0 && tBox.yMin < 0.015) ||
+      (tile.r < tile.rows - 1 && tBox.yMax > 0.985);
+    if (clippedAtInteriorSeam) continue;
+
+    const mappedLm = lm.map((pt) => ({
+      x: Math.max(0, Math.min(1, tileX + pt.x * tileW)),
+      y: Math.max(0, Math.min(1, tileY + pt.y * tileH)),
+      z: pt.z * tileW,
+    }));
+
+    const eyes = getMeshEyeCenters(mappedLm);
+    if (!eyes) continue;
+
+    remapped.push({
+      landmarks: mappedLm,
+      blendshapes: res.faceBlendshapes?.[i]?.categories || [],
+      bbox: computeLandmarkBbox(mappedLm),
+      rEye: eyes.rEye,
+      lEye: eyes.lEye,
+    });
+  }
+  return remapped;
+}
+
+/**
+ * Runs WIDER-FACE-trained SSD MobileNet v1 (+ optional 68 landmarks) to detect
+ * 45°–90° side-profile faces missed by MediaPipe's frontal-biased FaceLandmarker.
+ * Supports optional `cropSpec` ({ x, y, w, h }) for high-res tiled crowd photo scans.
+ */
+async function detectSsdProfileFaces(
+  sourceElement,
+  width,
+  height,
+  isVideo,
+  maxFaces,
+  cropSpec = null
+) {
+  if (!ssdNetReady || !faceApi || !width || !height) return [];
+
+  const sx = cropSpec ? Math.max(0, Math.floor(cropSpec.x * width)) : 0;
+  const sy = cropSpec ? Math.max(0, Math.floor(cropSpec.y * height)) : 0;
+  const sw = cropSpec
+    ? Math.max(1, Math.min(width - sx, Math.floor(cropSpec.w * width)))
+    : width;
+  const sh = cropSpec
+    ? Math.max(1, Math.min(height - sy, Math.floor(cropSpec.h * height)))
+    : height;
+
+  const maxDim = isVideo ? 384 : 1024;
+  const scale = Math.min(1, maxDim / Math.max(sw, sh));
+  const dstW = Math.max(1, Math.round(sw * scale));
+  const dstH = Math.max(1, Math.round(sh * scale));
+
+  if (ssdCanvas.width !== dstW) ssdCanvas.width = dstW;
+  if (ssdCanvas.height !== dstH) ssdCanvas.height = dstH;
+  ssdCtx.clearRect(0, 0, dstW, dstH);
+  ssdCtx.drawImage(sourceElement, sx, sy, sw, sh, 0, 0, dstW, dstH);
+
+  const minConf = Math.max(
+    0.22,
+    Math.min(0.55, (parseFloat(confidenceSlider.value) || 0.15) + 0.08)
+  );
+  const options = new faceApi.SsdMobilenetv1Options({
+    minConfidence: minConf,
+    maxResults: maxFaces,
+  });
+
+  let results;
+  try {
+    results = landmark68NetReady
+      ? await faceApi.detectAllFaces(ssdCanvas, options).withFaceLandmarks()
+      : await faceApi.detectAllFaces(ssdCanvas, options);
+  } catch (err) {
+    console.warn("SSD profile detection error:", err);
+    return [];
+  }
+
+  const cropX = sx / width;
+  const cropY = sy / height;
+  const cropW = sw / width;
+  const cropH = sh / height;
+
+  const out = [];
+  for (const item of results || []) {
+    const det = item.detection || item;
+    const box = det.box;
+    if (!box || box.width < 18 || box.height < 18) continue;
+    const aspect = box.width / box.height;
+    if (aspect > 2.4 || aspect < 0.35) continue;
+
+    const bbox = {
+      xMin: Math.max(0, cropX + (box.x / dstW) * cropW),
+      yMin: Math.max(0, cropY + (box.y / dstH) * cropH),
+      xMax: Math.min(1, cropX + ((box.x + box.width) / dstW) * cropW),
+      yMax: Math.min(1, cropY + ((box.y + box.height) / dstH) * cropH),
+    };
+
+    const positions = item.landmarks?.positions || null;
+    let normLm68 = null;
+    let rEye = null;
+    let lEye = null;
+
+    if (positions && positions.length >= 48) {
+      normLm68 = positions.map((p) => ({
+        x: Math.max(0, Math.min(1, cropX + (p.x / dstW) * cropW)),
+        y: Math.max(0, Math.min(1, cropY + (p.y / dstH) * cropH)),
+      }));
+      const eyes = getLandmarks68EyeCenters(positions, dstW, dstH);
+      if (eyes) {
+        rEye = {
+          x: Math.max(0, Math.min(1, cropX + eyes.rEye.x * cropW)),
+          y: Math.max(0, Math.min(1, cropY + eyes.rEye.y * cropH)),
+          z: 0,
+        };
+        lEye = {
+          x: Math.max(0, Math.min(1, cropX + eyes.lEye.x * cropW)),
+          y: Math.max(0, Math.min(1, cropY + eyes.lEye.y * cropH)),
+          z: 0,
+        };
+      }
+    }
+
+    if (!rEye || !lEye) {
+      const bw = bbox.xMax - bbox.xMin;
+      const bh = bbox.yMax - bbox.yMin;
+      rEye = { x: bbox.xMin + bw * 0.32, y: bbox.yMin + bh * 0.36, z: 0 };
+      lEye = { x: bbox.xMin + bw * 0.68, y: bbox.yMin + bh * 0.36, z: 0 };
+    }
+
+    out.push({
+      bbox,
+      rEye,
+      lEye,
+      landmarks68: normLm68,
+    });
+  }
+  return out;
+}
+
+function tryUpgradeSsdProfileWithMesh(sourceElement, width, height, ssdCand) {
+  if (!faceLandmarker) return null;
+  const bw = (ssdCand.bbox.xMax - ssdCand.bbox.xMin) * width;
+  const bh = (ssdCand.bbox.yMax - ssdCand.bbox.yMin) * height;
+  const padX = bw * 0.3;
+  const padY = bh * 0.3;
+  const sx = Math.max(0, Math.floor(ssdCand.bbox.xMin * width - padX));
+  const sy = Math.max(0, Math.floor(ssdCand.bbox.yMin * height - padY));
+  const ex = Math.min(width, Math.ceil(ssdCand.bbox.xMax * width + padX));
+  const ey = Math.min(height, Math.ceil(ssdCand.bbox.yMax * height + padY));
+  const sw = Math.max(1, ex - sx);
+  const sh = Math.max(1, ey - sy);
+
+  const scale = Math.min(2, 320 / Math.max(sw, sh));
+  const dstW = Math.max(32, Math.round(sw * scale));
+  const dstH = Math.max(32, Math.round(sh * scale));
+  if (profileCropCanvas.width !== dstW) profileCropCanvas.width = dstW;
+  if (profileCropCanvas.height !== dstH) profileCropCanvas.height = dstH;
+
+  profileCropCtx.clearRect(0, 0, dstW, dstH);
+  profileCropCtx.drawImage(sourceElement, sx, sy, sw, sh, 0, 0, dstW, dstH);
+
+  const res = faceLandmarker.detect(profileCropCanvas);
+  const lm = res?.faceLandmarks?.[0];
+  if (!lm || lm.length < 387) return null;
+
+  const cropX = sx / width;
+  const cropY = sy / height;
+  const cropW = sw / width;
+  const cropH = sh / height;
+  const mappedLm = lm.map((pt) => ({
+    x: Math.max(0, Math.min(1, cropX + pt.x * cropW)),
+    y: Math.max(0, Math.min(1, cropY + pt.y * cropH)),
+    z: pt.z * cropW,
+  }));
+  const eyes = getMeshEyeCenters(mappedLm);
+  if (!eyes) return null;
+
+  return {
+    landmarks: mappedLm,
+    blendshapes: res.faceBlendshapes?.[0]?.categories || [],
+    bbox: computeLandmarkBbox(mappedLm),
+    rEye: eyes.rEye,
+    lEye: eyes.lEye,
+  };
+}
+
+function createEmptyPipelineSlot() {
+  return {
+    tracks: [],
+    cachedSsdFaces: [],
+    cachedTileFaces: [],
+    cachedBlazeDets: [],
+    lastSsdMs: 0,
+    lastBlazeMs: 0,
+    lastTileMs: 0,
+    tileCycleCursor: 0,
+    frameCounter: 0,
+  };
+}
+
+async function runHybridDetection(sourceElement, isVideo, timestampMs, slot = null) {
+  const state = slot || createEmptyPipelineSlot();
+  const tracks = state.tracks;
+  const now = performance.now();
+  const width = sourceElement.videoWidth || sourceElement.naturalWidth || 0;
+  const height = sourceElement.videoHeight || sourceElement.naturalHeight || 0;
+  if (!width || !height) return [];
+
+  const maxFaces = parseInt(maxFacesSelect.value, 10) || 50;
+  const useCrowdTiles = !isVideo
+    ? Boolean(crowdTileCheckbox?.checked) || (maxFaces >= 20 && width >= 600)
+    : Boolean(crowdTileCheckbox?.checked);
+  const multiCamVideo = isVideo && activeCameras.length > 1;
+  const forceImageMode =
+    useCrowdTiles || multiCamVideo || Boolean(slot && slot.isImageStream);
+
+  let meshCandidates = [];
+  let detList = [];
+
+  if (forceImageMode) {
+    await ensureRunningMode("IMAGE");
+
+    const fullRes = faceLandmarker.detect(sourceElement);
+    mergeMeshCandidates(meshCandidates, collectMeshCandidatesFromResult(fullRes), maxFaces);
+
+    if (faceDetector && maskModeCheckbox.checked) {
+      if (!isVideo || now - state.lastBlazeMs >= 300) {
+        const res = faceDetector.detect(sourceElement);
+        state.cachedBlazeDets = res?.detections || [];
+        state.lastBlazeMs = now;
+      }
+      detList = state.cachedBlazeDets;
+    } else {
+      state.cachedBlazeDets = [];
+    }
+
+    if (useCrowdTiles && !isVideo) {
+      const grid3x2 = generateTileSpecs(3, 2, 0.25);
+      for (const tile of grid3x2) {
+        if (meshCandidates.length >= maxFaces) break;
+        mergeMeshCandidates(
+          meshCandidates,
+          detectOnTile(sourceElement, width, height, tile),
+          maxFaces
+        );
+      }
+
+      if (maxFaces >= 35 && width >= 900 && meshCandidates.length < maxFaces) {
+        const grid4x3 = generateTileSpecs(4, 3, 0.25);
+        for (let t = 0; t < grid4x3.length; t++) {
+          if (meshCandidates.length >= maxFaces) break;
+          mergeMeshCandidates(
+            meshCandidates,
+            detectOnTile(sourceElement, width, height, grid4x3[t]),
+            maxFaces
+          );
+          if (t % 4 === 3) {
+            await new Promise((r) => setTimeout(r, 0));
+          }
+        }
+      }
+    } else if (useCrowdTiles && isVideo) {
+      const grid3x2 = generateTileSpecs(3, 2, 0.25);
+      if (now - state.lastTileMs >= 140) {
+        const tileIdx = state.tileCycleCursor % grid3x2.length;
+        const tileCands = detectOnTile(sourceElement, width, height, grid3x2[tileIdx]);
+        const existingIdx = state.cachedTileFaces.findIndex((e) => e.tileIdx === tileIdx);
+        const tileSlot = { tileIdx, timestamp: now, candidates: tileCands };
+        if (existingIdx >= 0) {
+          state.cachedTileFaces[existingIdx] = tileSlot;
+        } else {
+          state.cachedTileFaces.push(tileSlot);
+        }
+        state.tileCycleCursor = (state.tileCycleCursor + 1) % grid3x2.length;
+        state.lastTileMs = now;
+      }
+
+      for (let i = state.cachedTileFaces.length - 1; i >= 0; i--) {
+        if (now - state.cachedTileFaces[i].timestamp > 950) {
+          state.cachedTileFaces.splice(i, 1);
+        } else {
+          mergeMeshCandidates(meshCandidates, state.cachedTileFaces[i].candidates, maxFaces);
+        }
+      }
+    }
+  } else {
+    state.cachedTileFaces.length = 0;
+    await ensureRunningMode(isVideo ? "VIDEO" : "IMAGE");
+
+    const lmResults = isVideo
+      ? faceLandmarker.detectForVideo(sourceElement, timestampMs)
+      : faceLandmarker.detect(sourceElement);
+    mergeMeshCandidates(meshCandidates, collectMeshCandidatesFromResult(lmResults), maxFaces);
+
+    if (faceDetector && maskModeCheckbox.checked) {
+      if (!isVideo || now - state.lastBlazeMs >= 300) {
+        const res = isVideo
+          ? faceDetector.detectForVideo(sourceElement, timestampMs)
+          : faceDetector.detect(sourceElement);
+        state.cachedBlazeDets = res?.detections || [];
+        state.lastBlazeMs = now;
+      }
+      detList = state.cachedBlazeDets;
+    } else {
+      state.cachedBlazeDets = [];
+    }
+  }
+
+  // SSD MobileNet v1 side-profile detection (45°-90° yaw), time-budgeted on video
+  let ssdCandidates = [];
+  let ranSsdThisFrame = false;
+  if (ssdNetReady) {
+    if (!isVideo) {
+      const ssdPools = [
+        ...(await detectSsdProfileFaces(sourceElement, width, height, false, maxFaces)),
+      ];
+      if (useCrowdTiles && width >= 1000 && meshCandidates.length < maxFaces) {
+        const ssdGrid = generateTileSpecs(2, 2, 0.2);
+        for (const tile of ssdGrid) {
+          if (meshCandidates.length + ssdPools.length >= maxFaces) break;
+          const tileSsd = await detectSsdProfileFaces(
+            sourceElement,
+            width,
+            height,
+            false,
+            maxFaces,
+            tile
+          );
+          ssdPools.push(...tileSsd);
+        }
+      }
+
+      await ensureRunningMode("IMAGE");
+      for (const cand of ssdPools) {
+        if (meshCandidates.length >= maxFaces) break;
+        const covered =
+          meshCandidates.some((m) =>
+            isDuplicateFace(m.bbox, m.rEye, m.lEye, cand.bbox, cand.rEye, cand.lEye)
+          ) ||
+          ssdCandidates.some((s) =>
+            isDuplicateFace(s.bbox, s.rEye, s.lEye, cand.bbox, cand.rEye, cand.lEye)
+          );
+        if (covered) continue;
+
+        const upgraded = tryUpgradeSsdProfileWithMesh(sourceElement, width, height, cand);
+        if (upgraded) {
+          mergeMeshCandidates(meshCandidates, [upgraded], maxFaces);
+        } else {
+          ssdCandidates.push(cand);
+        }
+      }
+    } else {
+      const ssdIntervalMs = meshCandidates.length === 0 ? 380 : 950;
+      if (now - state.lastSsdMs >= ssdIntervalMs) {
+        ranSsdThisFrame = true;
+        state.lastSsdMs = now;
+        const fresh = await detectSsdProfileFaces(sourceElement, width, height, true, maxFaces);
+        if (fresh.length > 0) {
+          state.cachedSsdFaces.length = 0;
+          for (const c of fresh) {
+            state.cachedSsdFaces.push({ ...c, timestamp: now });
+          }
+        } else {
+          for (let i = state.cachedSsdFaces.length - 1; i >= 0; i--) {
+            if (now - state.cachedSsdFaces[i].timestamp > 220) {
+              state.cachedSsdFaces.splice(i, 1);
+            }
+          }
+        }
+      } else {
+        for (let i = state.cachedSsdFaces.length - 1; i >= 0; i--) {
+          if (now - state.cachedSsdFaces[i].timestamp > 450) {
+            state.cachedSsdFaces.splice(i, 1);
+          }
+        }
+      }
+      ssdCandidates = state.cachedSsdFaces;
+    }
+  } else {
+    state.cachedSsdFaces.length = 0;
+  }
+
+  // 1) Collect lightweight candidate stubs (NO per-frame getImageData or toDataURL yet)
+  const rawFaces = [];
+
+  for (let i = 0; i < meshCandidates.length; i++) {
+    const cand = meshCandidates[i];
+    const pose = estimateFacePose(
+      "mesh-478",
+      cand.landmarks,
+      null,
+      null,
+      cand.bbox,
+      width,
+      height
+    );
+    const facePx = Math.round(
+      Math.min(
+        (cand.bbox.xMax - cand.bbox.xMin) * width,
+        (cand.bbox.yMax - cand.bbox.yMin) * height
+      )
+    );
+    rawFaces.push({
+      source: "mesh-478",
+      landmarks: cand.landmarks,
+      landmarks68: null,
+      blendshapes: cand.blendshapes,
+      bbox: cand.bbox,
+      rEye: cand.rEye,
+      lEye: cand.lEye,
+      pose,
+      facePx,
+      maskInfo: null,
+      upperAppearance: null,
+      fullAppearance: null,
+      periocularDescriptor: null,
+      boneRatios: null,
+      aspectFixed: true,
+      thumbDataUrl: null,
+      deepDescriptor: null,
+      emotion: null,
+    });
+  }
+
+  for (const cand of ssdCandidates) {
+    if (rawFaces.length >= maxFaces) break;
+    const alreadyCovered = rawFaces.some((u) =>
+      isDuplicateFace(u.bbox, u.rEye, u.lEye, cand.bbox, cand.rEye, cand.lEye)
+    );
+    if (alreadyCovered) continue;
+
+    const pose = estimateFacePose(
+      "ssd-profile",
+      null,
+      cand.landmarks68,
+      null,
+      cand.bbox,
+      width,
+      height
+    );
+    const facePx = Math.round(
+      Math.min(
+        (cand.bbox.xMax - cand.bbox.xMin) * width,
+        (cand.bbox.yMax - cand.bbox.yMin) * height
+      )
+    );
+    rawFaces.push({
+      source: "ssd-profile",
+      landmarks: null,
+      landmarks68: cand.landmarks68,
+      blendshapes: [],
+      bbox: cand.bbox,
+      rEye: cand.rEye,
+      lEye: cand.lEye,
+      pose,
+      facePx,
+      maskInfo: null,
+      upperAppearance: null,
+      fullAppearance: null,
+      periocularDescriptor: null,
+      boneRatios: null,
+      aspectFixed: true,
+      thumbDataUrl: null,
+      deepDescriptor: null,
+      emotion: null,
+    });
+  }
+
+  for (const det of detList) {
+    if (rawFaces.length >= maxFaces) break;
+    const bb = det.boundingBox;
+    if (!bb || !width || !height) continue;
+
+    const bbox = {
+      xMin: Math.max(0, bb.originX / width),
+      yMin: Math.max(0, bb.originY / height),
+      xMax: Math.min(1, (bb.originX + bb.width) / width),
+      yMax: Math.min(1, (bb.originY + bb.height) / height),
+    };
+    if (det.keypoints?.length < 2) continue;
+
+    const kps = det.keypoints;
+    const rEye = kps[0];
+    const lEye = kps[1];
+    const alreadyCovered = rawFaces.some((u) =>
+      isDuplicateFace(u.bbox, u.rEye, u.lEye, bbox, rEye, lEye)
+    );
+    if (alreadyCovered) continue;
+
+    const pose = estimateFacePose("blazeface", null, null, kps, bbox, width, height);
+    const facePx = Math.round(
+      Math.min((bbox.xMax - bbox.xMin) * width, (bbox.yMax - bbox.yMin) * height)
+    );
+    rawFaces.push({
+      source: "blazeface",
+      landmarks: null,
+      landmarks68: null,
+      keypoints: kps,
+      blendshapes: [],
+      bbox,
+      rEye,
+      lEye,
+      pose,
+      facePx,
+      maskInfo: null,
+      upperAppearance: null,
+      fullAppearance: null,
+      periocularDescriptor: null,
+      boneRatios: null,
+      aspectFixed: true,
+      thumbDataUrl: null,
+      deepDescriptor: null,
+      emotion: null,
+    });
+  }
+
+  // Sort row-by-row top-to-bottom, visual left-to-right on screen
+  const avgH =
+    rawFaces.reduce((sum, f) => sum + (f.bbox.yMax - f.bbox.yMin), 0) /
+    (rawFaces.length || 1);
+  const rowBand = Math.max(0.04, avgH * 0.65);
+
+  rawFaces.sort((a, b) => {
+    const cyA = (a.bbox.yMin + a.bbox.yMax) / 2;
+    const cyB = (b.bbox.yMin + b.bbox.yMax) / 2;
+    const rowDiff = Math.round(cyA / rowBand) - Math.round(cyB / rowBand);
+    if (rowDiff !== 0) return rowDiff;
+    const cxA = (a.bbox.xMin + a.bbox.xMax) / 2;
+    const cxB = (b.bbox.xMin + b.bbox.xMax) / 2;
+    return isVideo ? cxB - cxA : cxA - cxB;
+  });
+
+  // 2) Exclusive Face-Size-Adaptive Spatial Track Matching (BEFORE pixel extraction)
+  state.frameCounter++;
+  const trackPairs = [];
+
+  for (let i = 0; i < rawFaces.length; i++) {
+    const face = rawFaces[i];
+    const cx = (face.bbox.xMin + face.bbox.xMax) / 2;
+    const cy = (face.bbox.yMin + face.bbox.yMax) / 2;
+    const faceW = face.bbox.xMax - face.bbox.xMin;
+    const faceH = face.bbox.yMax - face.bbox.yMin;
+    const maxRadius = Math.min(0.14, Math.max(faceW, faceH) * 1.35);
+
+    for (let t = 0; t < tracks.length; t++) {
+      const tr = tracks[t];
+      const d = Math.hypot(cx - tr.cx, cy - tr.cy);
+      if (d < maxRadius) {
+        trackPairs.push({ faceIdx: i, trackIdx: t, dist: d });
+      }
+    }
+  }
+
+  trackPairs.sort((a, b) => a.dist - b.dist);
+  const usedFaces = new Set();
+  const usedTracks = new Set();
+  const faceTracks = new Array(rawFaces.length);
+
+  for (const pair of trackPairs) {
+    if (usedFaces.has(pair.faceIdx) || usedTracks.has(pair.trackIdx)) continue;
+    usedFaces.add(pair.faceIdx);
+    usedTracks.add(pair.trackIdx);
+    faceTracks[pair.faceIdx] = tracks[pair.trackIdx];
+  }
+
+  for (let i = 0; i < rawFaces.length; i++) {
+    const face = rawFaces[i];
+    const cx = (face.bbox.xMin + face.bbox.xMax) / 2;
+    const cy = (face.bbox.yMin + face.bbox.yMax) / 2;
+    let tr = faceTracks[i];
+
+    if (!tr) {
+      tr = {
+        cx,
+        cy,
+        lastSeen: now,
+        smoothBbox: { ...face.bbox },
+        lastFaceSnapshot: null,
+        cachedAppearance: null,
+        cachedMaskInfo: null,
+        cachedBoneRatios: null,
+        lastAppearanceMs: 0,
+        deepDescriptor: null,
+        deepQualitySum: 0,
+        cnnEmotionScores: null,
+        smoothedEmotionScores: null,
+        smoothedMaskScore: 20,
+        personScoreEma: Object.create(null),
+        lockedPerson: null,
+        lockedScore: 0,
+        lastDeepMs: 0,
+        lastExprMs: 0,
+      };
+      tracks.push(tr);
+      faceTracks[i] = tr;
+    } else {
+      const prevCx = tr.cx;
+      const prevCy = tr.cy;
+      tr.cx = cx;
+      tr.cy = cy;
+      tr.lastSeen = now;
+
+      if (tr.smoothBbox && Math.hypot(cx - prevCx, cy - prevCy) < 0.08) {
+        tr.smoothBbox = {
+          xMin: tr.smoothBbox.xMin * 0.35 + face.bbox.xMin * 0.65,
+          yMin: tr.smoothBbox.yMin * 0.35 + face.bbox.yMin * 0.65,
+          xMax: tr.smoothBbox.xMax * 0.35 + face.bbox.xMax * 0.65,
+          yMax: tr.smoothBbox.yMax * 0.35 + face.bbox.yMax * 0.65,
+        };
+      } else {
+        tr.smoothBbox = { ...face.bbox };
+      }
+      face.bbox = { ...tr.smoothBbox };
+    }
+    face.track = tr;
+  }
+
+  // 3) Cached Appearance, Mask & Bone Extraction (throttled per track on video)
+  const appearanceIntervalMs = rawFaces.length <= 6 ? 260 : 550;
+  let appearanceUpdates = 0;
+
+  for (let i = 0; i < rawFaces.length; i++) {
+    const face = rawFaces[i];
+    const tr = faceTracks[i];
+    const mustExtract =
+      !isVideo ||
+      !tr.cachedAppearance ||
+      (appearanceUpdates < 6 && now - tr.lastAppearanceMs >= appearanceIntervalMs);
+
+    if (mustExtract) {
+      appearanceUpdates++;
+      alignFaceToCanvas(
+        sourceElement,
+        face.rEye,
+        face.lEye,
+        width,
+        height,
+        face.bbox,
+        face.pose?.yawDeg || 0
+      );
+      const alignedPixels = alignedCtx.getImageData(0, 0, 96, 96);
+      const rawMaskInfo = detectMaskFromAlignedPixels(alignedPixels, face.pose);
+      const { upperAppearance, fullAppearance } =
+        extractAlignedAppearanceFeatures(alignedPixels);
+      const periocularDescriptor = extractPeriocularDescriptor(alignedPixels);
+      const boneRatios = face.landmarks
+        ? extractBoneProportions(face.landmarks, width, height)
+        : null;
+
+      tr.cachedAppearance = {
+        upperAppearance,
+        fullAppearance,
+        periocularDescriptor,
+        _upperCentered: centerAppearanceChannels(upperAppearance, 7),
+        _fullCentered: centerAppearanceChannels(fullAppearance, 7),
+      };
+      tr.cachedBoneRatios = boneRatios;
+      tr.lastAppearanceMs = now;
+
+      const rawScore = rawMaskInfo.maskScore ?? 20;
+      tr.smoothedMaskScore =
+        tr.cachedMaskInfo !== null ? tr.smoothedMaskScore * 0.65 + rawScore * 0.35 : rawScore;
+      const maskThresh = Math.abs(face.pose?.yawDeg || 0) >= 48 ? 64 : 46;
+      const isMaskedSmooth = tr.smoothedMaskScore >= maskThresh;
+      tr.cachedMaskInfo = {
+        isMasked: isMaskedSmooth,
+        maskScore: Math.round(tr.smoothedMaskScore),
+        confidence: isMaskedSmooth
+          ? Math.round(Math.max(60, tr.smoothedMaskScore))
+          : Math.round(Math.max(60, 100 - tr.smoothedMaskScore)),
+        statusText: isMaskedSmooth ? "マスク着用" : "マスクなし",
+      };
+    }
+
+    face.upperAppearance = tr.cachedAppearance.upperAppearance;
+    face.fullAppearance = tr.cachedAppearance.fullAppearance;
+    face.periocularDescriptor = tr.cachedAppearance.periocularDescriptor;
+    face._upperCentered = tr.cachedAppearance._upperCentered;
+    face._fullCentered = tr.cachedAppearance._fullCentered;
+    face.boneRatios = tr.cachedBoneRatios;
+    face.maskInfo = { ...tr.cachedMaskInfo };
+  }
+
+  // 4) Time-Budgeted Deep ResNet + EmotionCNN Neural Inference (never collides with SSD frame)
+  const minThreshold = parseInt(thresholdSlider.value, 10) || 55;
+  const neuralJobs = [];
+
+  for (let i = 0; i < rawFaces.length; i++) {
+    const face = rawFaces[i];
+    const tr = faceTracks[i];
+    const isLockedStrong = Boolean(tr.lockedPerson && tr.lockedScore >= minThreshold + 8);
+    const deepIntervalMs = isLockedStrong ? (rawFaces.length > 10 ? 1400 : 950) : 380;
+    const exprIntervalMs = rawFaces.length <= 6 ? 350 : 750;
+
+    const needDeep =
+      deepNetReady &&
+      (!isVideo || !tr.deepDescriptor || now - tr.lastDeepMs >= deepIntervalMs);
+    const needExpr =
+      expressionNetReady &&
+      !face.maskInfo.isMasked &&
+      !face.pose?.isExtremeProfile &&
+      (!isVideo || !tr.cnnEmotionScores || now - tr.lastExprMs >= exprIntervalMs);
+
+    const missingInitial =
+      (deepNetReady && !tr.deepDescriptor) ||
+      (expressionNetReady &&
+        !face.maskInfo.isMasked &&
+        !face.pose?.isExtremeProfile &&
+        !tr.cnnEmotionScores);
+
+    if (needDeep || needExpr) {
+      if (isVideo && ranSsdThisFrame && !missingInitial) continue;
+      neuralJobs.push({
+        idx: i,
+        needDeep,
+        needExpr,
+        priority: missingInitial
+          ? -1000000
+          : Math.min(tr.lastDeepMs || 0, tr.lastExprMs || 0),
+      });
+    }
+  }
+
+  if (isVideo) {
+    const budget = ranSsdThisFrame ? 1 : MAX_NEURAL_PER_VIDEO_FRAME;
+    if (neuralJobs.length > budget) {
+      neuralJobs.sort((a, b) => a.priority - b.priority);
+      neuralJobs.length = budget;
+    }
+  }
+
+  for (let j = 0; j < neuralJobs.length; j++) {
+    const job = neuralJobs[j];
+    const face = rawFaces[job.idx];
+    const tr = faceTracks[job.idx];
+
+    try {
+      alignFaceToCanvas(
+        sourceElement,
+        face.rEye,
+        face.lEye,
+        width,
+        height,
+        face.bbox,
+        face.pose?.yawDeg || 0
+      );
+
+      if (face.facePx > 0 && face.facePx < 75) {
+        enhanceSmallFaceCrop(deepCropCtx, 150, 150);
+      }
+
+      if (job.needDeep) {
+        const desc = await faceApi.computeFaceDescriptor(deepCropCanvas);
+        if (desc) {
+          const arr = Array.from(desc);
+          const yawRad = (Math.abs(face.pose?.yawDeg || 0) * Math.PI) / 180;
+          const q =
+            Math.max(0.25, Math.min(1.0, (face.facePx || 80) / 90)) *
+            Math.max(0.35, Math.cos(yawRad));
+
+          if (tr.deepDescriptor) {
+            const unitDist = euclideanDistance(
+              l2Normalize(tr.deepDescriptor),
+              l2Normalize(arr)
+            );
+            if (unitDist !== null && unitDist > 0.58) {
+              tr.deepDescriptor = arr;
+              tr.deepQualitySum = q;
+              tr.personScoreEma = Object.create(null);
+              tr.lockedPerson = null;
+              tr.lockedScore = 0;
+            } else {
+              const prevW = Math.min(4.0, tr.deepQualitySum || 1.0);
+              tr.deepDescriptor = averageFeatureVectors(
+                [tr.deepDescriptor, arr],
+                true,
+                [prevW, q]
+              );
+              tr.deepQualitySum = Math.min(5.0, prevW + q);
+            }
+          } else {
+            tr.deepDescriptor = arr;
+            tr.deepQualitySum = q;
+          }
+          tr.lastDeepMs = now;
+        }
+      }
+
+      if (job.needExpr) {
+        const expr = await faceApi.nets.faceExpressionNet.predictExpressions(deepCropCanvas);
+        if (expr && typeof expr.happy === "number") {
+          tr.cnnEmotionScores = {
+            neutral: expr.neutral || 0,
+            happy: expr.happy || 0,
+            sad: expr.sad || 0,
+            angry: expr.angry || 0,
+            fearful: expr.fearful || 0,
+            disgusted: expr.disgusted || 0,
+            surprised: expr.surprised || 0,
+          };
+          tr.lastExprMs = now;
+        }
+      }
+    } catch (err) {
+      console.warn("Neural face inference error:", err);
+    }
+
+    if (!isVideo && rawFaces.length > 12 && j > 0 && j % 12 === 0) {
+      await new Promise((r) => setTimeout(r, 0));
+    }
+  }
+
+  // 5) Instant FACS + Hybrid Emotion Fusion for ALL faces on every frame
+  for (let i = 0; i < rawFaces.length; i++) {
+    const face = rawFaces[i];
+    const tr = faceTracks[i];
+    face.deepDescriptor = tr.deepDescriptor;
+
+    const facsScores = computeFacsEmotionScores(face.blendshapes, face.maskInfo.isMasked);
+    face.emotion = fuseAndBuildEmotion(
+      facsScores,
+      tr.cnnEmotionScores,
+      tr.smoothedEmotionScores,
+      face.maskInfo.isMasked,
+      isVideo
+    );
+    tr.smoothedEmotionScores = face.emotion.smoothedRaw;
+  }
+
+  // Coast briefly (up to 220ms) for active video tracks missed in a single frame
+  if (isVideo) {
+    for (let t = 0; t < tracks.length; t++) {
+      if (usedTracks.has(t)) continue;
+      const tr = tracks[t];
+      if (now - tr.lastSeen < 220 && tr.lastFaceSnapshot && rawFaces.length < maxFaces) {
+        const snap = tr.lastFaceSnapshot;
+        const overlapsLive = rawFaces.some((live) =>
+          isDuplicateFace(live.bbox, live.rEye, live.lEye, snap.bbox, snap.rEye, snap.lEye)
+        );
+        if (!overlapsLive) {
+          rawFaces.push({
+            ...snap,
+            landmarks: null,
+            landmarks68: null,
+            keypoints: null,
+            coasted: true,
+            track: tr,
+          });
+        }
+      }
+    }
+  }
+
+  // Prune stale tracks older than 1.5s
+  for (let i = tracks.length - 1; i >= 0; i--) {
+    if (now - tracks[i].lastSeen > 1500) {
+      tracks.splice(i, 1);
+    }
+  }
+
+  // 6) Run Multi-Person Identity Assignment across all detected faces
+  assignIdentitiesToAllFaces(rawFaces, isVideo);
+
+  // Save latest live snapshot per track for short dropout coasting
+  for (let i = 0; i < rawFaces.length; i++) {
+    const face = rawFaces[i];
+    if (!face.coasted && face.track) {
+      face.track.lastFaceSnapshot = { ...face };
+    }
+  }
+
+  return rawFaces;
+}
+
+// ============================================================================
+// 7. MULTI-CAMERA MANAGER, ROUND-ROBIN SCHEDULER & IMAGE UPLOAD
+// ============================================================================
+
+function isLikelyExternalCameraLabel(label) {
+  if (!label) return false;
+  return /usb|external|rear|back|environment|logitech|hdmi|capture|elgato|obs|virtual|droidcam|iriun|epoccam|camo|ndi|c920|c922|brio/i.test(
+    label
+  );
+}
+
+function getSlotMediaElement(slot) {
+  return slot ? slot.videoEl || slot.imgEl || null : null;
+}
+
+function getSlotDimensions(slot) {
+  const el = getSlotMediaElement(slot);
+  if (!el) return { width: 0, height: 0 };
+  return {
+    width: el.videoWidth || el.naturalWidth || 0,
+    height: el.videoHeight || el.naturalHeight || 0,
+  };
+}
+
+function getActiveCameraSlot() {
+  if (!activeCameras.length) return null;
+  return activeCameras.find((c) => c.id === activeCameraId) || activeCameras[0];
+}
+
+function getActiveTargetContext() {
+  const cam = getActiveCameraSlot();
+  const camEl = getSlotMediaElement(cam);
+  const { width: camW, height: camH } = getSlotDimensions(cam);
+  if (cam && camEl && camW > 0 && camH > 0) {
+    return {
+      sourceElement: camEl,
+      width: camW,
+      height: camH,
+      detections: cam.detections,
+      isVideo: true,
+      label: cam.label,
+    };
+  }
+  if (!uploadedImage.hidden && uploadedImage.naturalWidth > 0) {
+    return {
+      sourceElement: uploadedImage,
+      width: uploadedImage.naturalWidth,
+      height: uploadedImage.naturalHeight,
+      detections: imageDetections,
+      isVideo: false,
+      label: "画像",
+    };
+  }
+  return null;
+}
+
+async function refreshCameraDevices() {
+  if (!navigator.mediaDevices?.enumerateDevices || !cameraSelect) return;
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    availableVideoDevices = devices.filter((d) => d.kind === "videoinput");
+    const prevVal = cameraSelect.value;
+
+    cameraSelect.innerHTML = "";
+    if (availableVideoDevices.length === 0) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "カメラ未検出";
+      cameraSelect.appendChild(opt);
+    } else {
+      availableVideoDevices.forEach((dev, idx) => {
+        const opt = document.createElement("option");
+        opt.value = dev.deviceId;
+        opt.textContent = dev.label || `カメラ ${idx + 1}`;
+        cameraSelect.appendChild(opt);
+      });
+      if (prevVal && availableVideoDevices.some((d) => d.deviceId === prevVal)) {
+        cameraSelect.value = prevVal;
+      }
+    }
+  } catch (err) {
+    console.warn("Could not enumerate cameras:", err);
+  }
+}
+
+if (navigator.mediaDevices?.addEventListener) {
+  navigator.mediaDevices.addEventListener("devicechange", refreshCameraDevices);
+}
+
+if (refreshCamerasBtn) {
+  refreshCamerasBtn.addEventListener("click", refreshCameraDevices);
+}
+
+function updateCameraGridLayout() {
+  const count = activeCameras.length;
+  if (activeCamerasCountEl) activeCamerasCountEl.textContent = count;
+
+  if (count === 0) {
+    if (cameraGrid) {
+      cameraGrid.hidden = true;
+      cameraGrid.className = "camera-grid";
+    }
+    webcamBtn.textContent = "カメラ起動";
+    if (uploadedImage.hidden) {
+      placeholder.hidden = false;
+      canvasElement.hidden = true;
+    }
+    return;
+  }
+
+  uploadedImage.hidden = true;
+  canvasElement.hidden = true;
+  placeholder.hidden = true;
+  if (cameraGrid) {
+    cameraGrid.hidden = false;
+    cameraGrid.className = `camera-grid count-${Math.min(4, count)}`;
+  }
+  webcamBtn.textContent = count > 1 ? "全カメラ停止" : "カメラ停止";
+  if (addCameraBtn) addCameraBtn.disabled = count >= MAX_CAMERAS || !faceLandmarker;
+  if (externalCamConnectBtn) externalCamConnectBtn.disabled = count >= MAX_CAMERAS || !faceLandmarker;
+
+  activeCameras.forEach((cam) => {
+    cam.tileEl.classList.toggle("active", cam.id === activeCameraId);
+    cam.tileEl.classList.toggle("mirrored", cam.mirrored);
+  });
+}
+
+function setActiveCamera(slotId) {
+  const target = activeCameras.find((c) => c.id === slotId);
+  if (!target) return;
+  activeCameraId = slotId;
+  currentDetections = target.detections;
+  updateCameraGridLayout();
+  updateTelemetryUI(target.detections, true);
+}
+
+function removeCameraSlot(slotId) {
+  const idx = activeCameras.findIndex((c) => c.id === slotId);
+  if (idx < 0) return;
+  const cam = activeCameras[idx];
+  if (typeof cam.cleanup === "function") {
+    cam.cleanup();
+  }
+  if (cam.stream) {
+    cam.stream.getTracks().forEach((t) => t.stop());
+  }
+  if (cam.tileEl && cam.tileEl.parentNode) {
+    cam.tileEl.parentNode.removeChild(cam.tileEl);
+  }
+  activeCameras.splice(idx, 1);
+
+  if (activeCameras.length === 0) {
+    activeCameraId = null;
+    schedulerRunning = false;
+    currentDetections = [];
+    faceCountEl.textContent = "0";
+    fpsCounterEl.textContent = "0";
+    captureBtn.disabled = true;
+    burstBtn.disabled = true;
+    if (addCameraBtn) addCameraBtn.disabled = !faceLandmarker;
+    if (externalCamConnectBtn) externalCamConnectBtn.disabled = !faceLandmarker;
+    updateTelemetryUI([], true);
+  } else {
+    if (activeCameraId === slotId) {
+      activeCameraId = activeCameras[0].id;
+    }
+    const activeCam = getActiveCameraSlot();
+    currentDetections = activeCam ? activeCam.detections : [];
+    updateTelemetryUI(currentDetections, true);
+  }
+  updateCameraGridLayout();
+}
+
+function stopAllCameras() {
+  while (activeCameras.length > 0) {
+    removeCameraSlot(activeCameras[0].id);
+  }
+}
+
+async function createCameraSlot(deviceId, preferredLabel = "") {
+  if (!faceLandmarker || activeCameras.length >= MAX_CAMERAS) return null;
+
+  const isPrimary = activeCameras.length === 0;
+  const videoConstraints = {
+    width: { ideal: isPrimary ? 1920 : 1280 },
+    height: { ideal: isPrimary ? 1080 : 720 },
+  };
+  if (deviceId) {
+    videoConstraints.deviceId = { exact: deviceId };
+  } else {
+    videoConstraints.facingMode = "user";
+  }
+
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints });
+  } catch (err) {
+    // Retry with relaxed constraints if exact resolution failed
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: deviceId ? { deviceId: { exact: deviceId } } : true,
+      });
+    } catch (err2) {
+      alert("カメラにアクセスできませんでした: " + err2.message);
+      return null;
+    }
+  }
+
+  // Refresh device list now that permission has been granted (populates hardware names)
+  await refreshCameraDevices();
+
+  const track = stream.getVideoTracks()[0];
+  const resolvedDeviceId = track?.getSettings?.().deviceId || deviceId || "";
+  const slotId = `cam_${nextCameraSlotSeq++}`;
+  const label =
+    preferredLabel ||
+    track?.label ||
+    `カメラ ${activeCameras.length + 1}`;
+  const defaultMirrored = !isLikelyExternalCameraLabel(label);
+
+  const tileEl = document.createElement("div");
+  tileEl.className = `camera-tile${defaultMirrored ? " mirrored" : ""}`;
+  tileEl.dataset.camId = slotId;
+
+  const videoEl = document.createElement("video");
+  videoEl.autoplay = true;
+  videoEl.playsInline = true;
+  videoEl.muted = true;
+  videoEl.srcObject = stream;
+
+  const tileCanvasEl = document.createElement("canvas");
+  const tileCtx2d = tileCanvasEl.getContext("2d");
+  const tileDrawingUtils = new DrawingUtils(tileCtx2d);
+
+  const barEl = document.createElement("div");
+  barEl.className = "camera-tile-bar";
+
+  const labelEl = document.createElement("span");
+  labelEl.className = "camera-tile-label";
+  labelEl.textContent = label;
+
+  const actionsEl = document.createElement("div");
+  actionsEl.className = "camera-tile-actions";
+
+  const statusSpan = document.createElement("span");
+  statusSpan.textContent = "0人";
+
+  const mirrorBtn = document.createElement("button");
+  mirrorBtn.type = "button";
+  mirrorBtn.className = "camera-tile-btn";
+  mirrorBtn.title = "左右反転を切り替え";
+  mirrorBtn.textContent = "⇄";
+
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "camera-tile-btn close";
+  closeBtn.title = "このカメラを閉じる";
+  closeBtn.textContent = "×";
+
+  actionsEl.append(statusSpan, mirrorBtn, closeBtn);
+  barEl.append(labelEl, actionsEl);
+  tileEl.append(videoEl, tileCanvasEl, barEl);
+  cameraGrid.appendChild(tileEl);
+
+  const slot = {
+    id: slotId,
+    deviceId: resolvedDeviceId,
+    label,
+    stream,
+    isExternal: isLikelyExternalCameraLabel(label),
+    isImageStream: false,
+    streamKind: "usb-webcam",
+    tileEl,
+    videoEl,
+    imgEl: null,
+    canvasEl: tileCanvasEl,
+    ctx: tileCtx2d,
+    drawingUtils: tileDrawingUtils,
+    statusSpan,
+    mirrored: defaultMirrored,
+    isProcessing: false,
+    lastVideoTime: -1,
+    lastImageProcessMs: 0,
+    snapshotSeq: 0,
+    lastProcessedSnapshotSeq: -1,
+    lastFrameMs: performance.now(),
+    fps: 0,
+    detections: [],
+    cleanup: null,
+    ...createEmptyPipelineSlot(),
+  };
+
+  mirrorBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    slot.mirrored = !slot.mirrored;
+    updateCameraGridLayout();
+  });
+
+  closeBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    removeCameraSlot(slotId);
+  });
+
+  tileEl.addEventListener("click", () => {
+    setActiveCamera(slotId);
+  });
+
+  tileCanvasEl.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (activeCameraId !== slotId) {
+      setActiveCamera(slotId);
+    }
+    handleCanvasFaceClick(e, tileCanvasEl, slot.detections, slot.mirrored, true);
+  });
+
+  activeCameras.push(slot);
+  activeCameraId = slotId;
+  updateCameraGridLayout();
+
+  try {
+    await videoEl.play();
+  } catch {
+    // Autoplay attribute handles playback once loaded
+  }
+
+  if (!schedulerRunning) {
+    schedulerRunning = true;
+    window.requestAnimationFrame(runCameraSchedulerLoop);
+  }
+  return slot;
+}
+
+/**
+ * Connects an external IP / network / smartphone camera via `/api/cam-proxy`
+ * supporting MJPEG streams, JPEG snapshot polling, and HTTP video streams.
+ */
+async function createExternalCameraSlot(rawUrl, preferredLabel = "", mode = "auto") {
+  if (!faceLandmarker || activeCameras.length >= MAX_CAMERAS) return null;
+  const trimmed = String(rawUrl || "").trim();
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    alert("有効な http:// または https:// のカメラURLを入力してください。");
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    alert("http:// または https:// のURLのみ対応しています。");
+    return null;
+  }
+
+  let resolvedMode = mode;
+  if (!resolvedMode || resolvedMode === "auto") {
+    const low = `${parsed.pathname}${parsed.search}`.toLowerCase();
+    if (/\.(mp4|webm|ogg)(\?|$)/i.test(low)) {
+      resolvedMode = "video";
+    } else if (
+      /\.(jpe?g|png|webp)(\?|$)/i.test(low) ||
+      /(shot\.jpg|snapshot|capture|still)/i.test(low)
+    ) {
+      resolvedMode = "snapshot";
+    } else {
+      resolvedMode = "mjpeg";
+    }
+  }
+
+  try {
+    localStorage.setItem("emotiongraph_last_ext_cam_url", trimmed);
+  } catch {
+    // Ignore storage quota errors
+  }
+
+  const slotId = `cam_${nextCameraSlotSeq++}`;
+  const label =
+    String(preferredLabel || "").trim() ||
+    `外部カメラ (${parsed.hostname})`;
+  const proxyUrl = `/api/cam-proxy?url=${encodeURIComponent(trimmed)}`;
+
+  const tileEl = document.createElement("div");
+  tileEl.className = "camera-tile";
+  tileEl.dataset.camId = slotId;
+
+  const tileCanvasEl = document.createElement("canvas");
+  const tileCtx2d = tileCanvasEl.getContext("2d");
+  const tileDrawingUtils = new DrawingUtils(tileCtx2d);
+
+  const barEl = document.createElement("div");
+  barEl.className = "camera-tile-bar";
+
+  const labelEl = document.createElement("span");
+  labelEl.className = "camera-tile-label";
+  labelEl.textContent = `🌐 ${label}`;
+
+  const actionsEl = document.createElement("div");
+  actionsEl.className = "camera-tile-actions";
+
+  const statusSpan = document.createElement("span");
+  statusSpan.textContent = "接続中...";
+
+  const mirrorBtn = document.createElement("button");
+  mirrorBtn.type = "button";
+  mirrorBtn.className = "camera-tile-btn";
+  mirrorBtn.title = "左右反転を切り替え";
+  mirrorBtn.textContent = "⇄";
+
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "camera-tile-btn close";
+  closeBtn.title = "このカメラを閉じる";
+  closeBtn.textContent = "×";
+
+  actionsEl.append(statusSpan, mirrorBtn, closeBtn);
+  barEl.append(labelEl, actionsEl);
+
+  let videoEl = null;
+  let imgEl = null;
+  let snapshotTimer = null;
+  let disposed = false;
+
+  const slot = {
+    id: slotId,
+    deviceId: `ext:${trimmed}`,
+    label,
+    stream: null,
+    isExternal: true,
+    isImageStream: resolvedMode !== "video",
+    streamKind: resolvedMode,
+    tileEl,
+    videoEl: null,
+    imgEl: null,
+    canvasEl: tileCanvasEl,
+    ctx: tileCtx2d,
+    drawingUtils: tileDrawingUtils,
+    statusSpan,
+    mirrored: false,
+    isProcessing: false,
+    lastVideoTime: -1,
+    lastImageProcessMs: 0,
+    snapshotSeq: 0,
+    lastProcessedSnapshotSeq: -1,
+    lastFrameMs: performance.now(),
+    fps: 0,
+    detections: [],
+    cleanup: () => {
+      disposed = true;
+      if (snapshotTimer) {
+        clearTimeout(snapshotTimer);
+        snapshotTimer = null;
+      }
+      if (imgEl) {
+        imgEl.onload = null;
+        imgEl.onerror = null;
+        imgEl.src = "";
+      }
+      if (videoEl) {
+        videoEl.pause();
+        videoEl.removeAttribute("src");
+        videoEl.load();
+      }
+    },
+    ...createEmptyPipelineSlot(),
+  };
+
+  if (resolvedMode === "video") {
+    videoEl = document.createElement("video");
+    videoEl.crossOrigin = "anonymous";
+    videoEl.autoplay = true;
+    videoEl.playsInline = true;
+    videoEl.muted = true;
+    videoEl.loop = true;
+    videoEl.src = proxyUrl;
+    videoEl.onerror = () => {
+      statusSpan.textContent = "接続エラー";
+    };
+    slot.videoEl = videoEl;
+    tileEl.append(videoEl, tileCanvasEl, barEl);
+  } else {
+    imgEl = document.createElement("img");
+    imgEl.crossOrigin = "anonymous";
+    imgEl.alt = label;
+    slot.imgEl = imgEl;
+    tileEl.append(imgEl, tileCanvasEl, barEl);
+
+    if (resolvedMode === "snapshot") {
+      const fetchNextSnapshot = () => {
+        if (disposed) return;
+        const loader = new Image();
+        loader.crossOrigin = "anonymous";
+        loader.onload = () => {
+          if (disposed) return;
+          imgEl.src = loader.src;
+          slot.snapshotSeq++;
+          snapshotTimer = setTimeout(fetchNextSnapshot, 95);
+        };
+        loader.onerror = () => {
+          if (disposed) return;
+          statusSpan.textContent = "接続エラー";
+          snapshotTimer = setTimeout(fetchNextSnapshot, 650);
+        };
+        const sep = proxyUrl.includes("?") ? "&" : "?";
+        loader.src = `${proxyUrl}${sep}_ts=${Date.now()}`;
+      };
+      fetchNextSnapshot();
+    } else {
+      imgEl.onload = () => {
+        if (!disposed && statusSpan.textContent === "接続中...") {
+          statusSpan.textContent = "受信中";
+        }
+      };
+      imgEl.onerror = () => {
+        if (!disposed) {
+          statusSpan.textContent = "接続エラー";
+        }
+      };
+      imgEl.src = proxyUrl;
+    }
+  }
+
+  cameraGrid.appendChild(tileEl);
+
+  mirrorBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    slot.mirrored = !slot.mirrored;
+    updateCameraGridLayout();
+  });
+
+  closeBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    removeCameraSlot(slotId);
+  });
+
+  tileEl.addEventListener("click", () => {
+    setActiveCamera(slotId);
+  });
+
+  tileCanvasEl.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (activeCameraId !== slotId) {
+      setActiveCamera(slotId);
+    }
+    handleCanvasFaceClick(e, tileCanvasEl, slot.detections, slot.mirrored, true);
+  });
+
+  activeCameras.push(slot);
+  activeCameraId = slotId;
+  updateCameraGridLayout();
+
+  if (videoEl) {
+    try {
+      await videoEl.play();
+    } catch {
+      // Autoplay handles start when metadata arrives
+    }
+  }
+
+  if (!schedulerRunning) {
+    schedulerRunning = true;
+    window.requestAnimationFrame(runCameraSchedulerLoop);
+  }
+  return slot;
+}
+
+async function runCameraSchedulerLoop() {
+  if (!schedulerRunning || activeCameras.length === 0) {
+    schedulerRunning = false;
+    return;
+  }
+
+  const nowLoop = performance.now();
+  const total = activeCameras.length;
+  let picked = null;
+  for (let step = 0; step < total; step++) {
+    const idx = (schedulerCamCursor + step) % total;
+    const cam = activeCameras[idx];
+    if (!cam || cam.isProcessing) continue;
+
+    let ready = false;
+    if (cam.videoEl) {
+      ready =
+        cam.videoEl.videoWidth > 0 &&
+        cam.videoEl.videoHeight > 0 &&
+        cam.lastVideoTime !== cam.videoEl.currentTime;
+    } else if (cam.imgEl) {
+      const hasDims = cam.imgEl.naturalWidth > 0 && cam.imgEl.naturalHeight > 0;
+      if (hasDims) {
+        if (cam.streamKind === "snapshot") {
+          ready = cam.snapshotSeq !== cam.lastProcessedSnapshotSeq;
+        } else {
+          ready = nowLoop - cam.lastImageProcessMs >= 85;
+        }
+      }
+    }
+
+    if (ready) {
+      picked = cam;
+      schedulerCamCursor = (idx + 1) % total;
+      break;
+    }
+  }
+
+  if (picked) {
+    picked.isProcessing = true;
+    const mediaEl = getSlotMediaElement(picked);
+    const { width: srcW, height: srcH } = getSlotDimensions(picked);
+
+    if (picked.videoEl) {
+      picked.lastVideoTime = picked.videoEl.currentTime;
+    } else {
+      picked.lastImageProcessMs = nowLoop;
+      picked.lastProcessedSnapshotSeq = picked.snapshotSeq;
+    }
+
+    if (picked.canvasEl.width !== srcW) {
+      picked.canvasEl.width = srcW;
+    }
+    if (picked.canvasEl.height !== srcH) {
+      picked.canvasEl.height = srcH;
+    }
+
+    const nowMs = performance.now();
+    const delta = nowMs - picked.lastFrameMs;
+    if (delta > 0) {
+      picked.fps = Math.round(1000 / delta);
+    }
+    picked.lastFrameMs = nowMs;
+
+    try {
+      picked.detections = await runHybridDetection(mediaEl, true, nowMs, picked);
+      const isActiveCam = picked.id === activeCameraId;
+      if (isActiveCam) {
+        currentDetections = picked.detections;
+      }
+
+      renderDetectionsToCanvas(
+        picked.detections,
+        picked.canvasEl,
+        picked.ctx,
+        picked.drawingUtils,
+        picked.mirrored,
+        isActiveCam
+      );
+
+      picked.statusSpan.textContent = `${picked.detections.length}人 • ${picked.fps}fps`;
+
+      const totalFaces = activeCameras.reduce((acc, c) => acc + c.detections.length, 0);
+      faceCountEl.textContent =
+        activeCameras.length > 1
+          ? `${totalFaces} (選択: ${getActiveCameraSlot()?.detections.length || 0})`
+          : String(totalFaces);
+
+      const avgFps =
+        activeCameras.reduce((acc, c) => acc + (c.fps || 0), 0) / activeCameras.length;
+      fpsCounterEl.textContent = String(Math.round(avgFps));
+    } finally {
+      picked.isProcessing = false;
+    }
+  }
+
+  if (schedulerRunning && activeCameras.length > 0) {
+    window.requestAnimationFrame(runCameraSchedulerLoop);
+  }
+}
+
+webcamBtn.addEventListener("click", async () => {
+  if (!faceLandmarker) return;
+  if (activeCameras.length > 0) {
+    stopAllCameras();
+    return;
+  }
+  const chosenDeviceId = cameraSelect?.value || "";
+  const chosenLabel =
+    cameraSelect?.selectedOptions?.[0]?.textContent || "カメラ 1";
+  await createCameraSlot(chosenDeviceId, chosenLabel);
+});
+
+if (addCameraBtn) {
+  addCameraBtn.addEventListener("click", async () => {
+    if (!faceLandmarker || activeCameras.length >= MAX_CAMERAS) return;
+    await refreshCameraDevices();
+
+    const activeIds = new Set(activeCameras.map((c) => c.deviceId).filter(Boolean));
+    const selectedId = cameraSelect?.value || "";
+
+    let targetDevice = null;
+    if (selectedId && !activeIds.has(selectedId)) {
+      targetDevice = availableVideoDevices.find((d) => d.deviceId === selectedId) || {
+        deviceId: selectedId,
+        label: cameraSelect?.selectedOptions?.[0]?.textContent || "",
+      };
+    } else {
+      targetDevice = availableVideoDevices.find((d) => !activeIds.has(d.deviceId)) || null;
+    }
+
+    if (!targetDevice && activeCameras.length > 0) {
+      statusBadge.textContent = "追加可能な別カメラが検出されませんでした";
+      setTimeout(() => {
+        if (deepNetReady) {
+          statusBadge.textContent = "全AIモデル準備完了 (MediaPipe + SSD横顔 + ResNet + 感情CNN)";
+        }
+      }, 2400);
+      return;
+    }
+
+    await createCameraSlot(
+      targetDevice ? targetDevice.deviceId : "",
+      targetDevice ? targetDevice.label : ""
+    );
+  });
+}
+
+if (externalCamToggleBtn && externalCamPanel) {
+  externalCamToggleBtn.addEventListener("click", () => {
+    externalCamPanel.hidden = !externalCamPanel.hidden;
+    if (!externalCamPanel.hidden && externalCamUrlInput) {
+      externalCamUrlInput.focus();
+    }
+  });
+}
+
+async function handleConnectExternalCamera() {
+  if (!externalCamUrlInput) return;
+  const url = externalCamUrlInput.value.trim();
+  if (!url) {
+    externalCamUrlInput.focus();
+    return;
+  }
+  const label = externalCamNameInput ? externalCamNameInput.value.trim() : "";
+  const mode = externalCamTypeSelect ? externalCamTypeSelect.value : "auto";
+  const slot = await createExternalCameraSlot(url, label, mode);
+  if (slot && externalCamPanel) {
+    externalCamPanel.hidden = true;
+  }
+}
+
+if (externalCamConnectBtn) {
+  externalCamConnectBtn.addEventListener("click", handleConnectExternalCamera);
+}
+
+[externalCamUrlInput, externalCamNameInput].forEach((el) => {
+  if (!el) return;
+  el.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      handleConnectExternalCamera();
+    }
+  });
+});
+
+imageUpload.addEventListener("change", async (e) => {
+  const file = e.target.files?.[0];
+  if (!file || !faceLandmarker) return;
+
+  if (activeCameras.length > 0) {
+    stopAllCameras();
+  }
+
+  const url = URL.createObjectURL(file);
+  uploadedImage.onload = async () => {
+    if (cameraGrid) cameraGrid.hidden = true;
+    uploadedImage.hidden = false;
+    canvasElement.hidden = false;
+    placeholder.hidden = true;
+    canvasElement.classList.remove("mirrored");
+
+    if (canvasElement.width !== uploadedImage.naturalWidth) {
+      canvasElement.width = uploadedImage.naturalWidth;
+    }
+    if (canvasElement.height !== uploadedImage.naturalHeight) {
+      canvasElement.height = uploadedImage.naturalHeight;
+    }
+
+    imageDetections = await runHybridDetection(
+      uploadedImage,
+      false,
+      performance.now(),
+      null
+    );
+    currentDetections = imageDetections;
+    renderDetections(currentDetections, false);
+    URL.revokeObjectURL(url);
+  };
+  uploadedImage.src = url;
+});
+
+// ============================================================================
+// 8. CANVAS RENDERING, CROWD BADGES & CLICK-TO-INSPECT
+// ============================================================================
+
+function drawPillRow(targetCtx, bx, bw, topY, badgeH, fontSpec, pills, isMirrored) {
+  targetCtx.save();
+  targetCtx.font = fontSpec;
+  const padX = badgeH <= 16 ? 8 : 12;
+  const widths = pills.map((p) => targetCtx.measureText(p.text).width + padX);
+  const textY = Math.round(badgeH * 0.72);
+
+  if (isMirrored) {
+    targetCtx.translate(bx + bw, topY);
+    targetCtx.scale(-1, 1);
+  } else {
+    targetCtx.translate(bx, topY);
+  }
+
+  let offsetX = 0;
+  for (let i = 0; i < pills.length; i++) {
+    const pw = widths[i];
+    targetCtx.fillStyle = pills[i].bg;
+    targetCtx.fillRect(offsetX, 0, pw, badgeH);
+    targetCtx.fillStyle = "#090b10";
+    targetCtx.fillText(pills[i].text, offsetX + padX / 2, textY);
+    offsetX += pw + 4;
+  }
+  targetCtx.restore();
+}
+
+function getSelectedFaceIndex(count) {
+  if (!count) return -1;
+  if (targetFaceSelect.value === "all") return 0;
+  const parsed = Number(targetFaceSelect.value);
+  return Number.isFinite(parsed) ? Math.min(Math.max(0, parsed), count - 1) : 0;
+}
+
+function getPersonColor(name) {
+  if (!name) return PERSON_COLORS[0];
+  let hash = 0;
+  for (let i = 0; i < name.length; i++) {
+    hash = (hash * 31 + name.charCodeAt(i)) | 0;
+  }
+  return PERSON_COLORS[Math.abs(hash) % PERSON_COLORS.length];
+}
+
+function renderDetections(faces, isMirrored) {
+  faceCountEl.textContent = faces.length;
+  renderDetectionsToCanvas(faces, canvasElement, canvasCtx, drawingUtils, isMirrored, true);
+}
+
+function renderDetectionsToCanvas(
+  faces,
+  targetCanvas,
+  targetCtx,
+  targetDrawingUtils,
+  isMirrored,
+  updateUI = true
+) {
+  const w = targetCanvas.width;
+  const h = targetCanvas.height;
+
+  targetCtx.save();
+  targetCtx.clearRect(0, 0, w, h);
+
+  if (updateUI) {
+    const hasFace = faces.some((f) => !f.coasted);
+    captureBtn.disabled = !hasFace;
+    burstBtn.disabled = !hasFace;
+    updateTargetFaceDropdown(faces.length);
+  }
+
+  const selectedIdx = getSelectedFaceIndex(faces.length);
+  const showTesselation = faces.length <= 6 && activeCameras.length <= 1;
+
+  faces.forEach((face, idx) => {
+    const isMasked = face.maskInfo?.isMasked;
+    const boxColor = face.recognition?.matched
+      ? getPersonColor(face.recognition.name)
+      : "#94a3b8";
+
+    const drawMeshForFace =
+      toggleMesh.checked && (faces.length <= 20 || idx === selectedIdx);
+
+    if (drawMeshForFace) {
+      if (face.landmarks) {
+        if (showTesselation) {
+          targetDrawingUtils.drawConnectors(
+            face.landmarks,
+            FaceLandmarker.FACE_LANDMARKS_TESSELATION,
+            {
+              color: isMasked ? "#C0C0C020" : "#C0C0C055",
+              lineWidth: 1,
+            }
+          );
+        }
+        const featureWidth = faces.length > 25 ? 1.1 : 1.8;
+        targetDrawingUtils.drawConnectors(
+          face.landmarks,
+          FaceLandmarker.FACE_LANDMARKS_RIGHT_EYE,
+          { color: "#FF3030", lineWidth: featureWidth }
+        );
+        targetDrawingUtils.drawConnectors(
+          face.landmarks,
+          FaceLandmarker.FACE_LANDMARKS_RIGHT_EYEBROW,
+          { color: "#FF3030", lineWidth: featureWidth }
+        );
+        targetDrawingUtils.drawConnectors(
+          face.landmarks,
+          FaceLandmarker.FACE_LANDMARKS_LEFT_EYE,
+          { color: "#30FF30", lineWidth: featureWidth }
+        );
+        targetDrawingUtils.drawConnectors(
+          face.landmarks,
+          FaceLandmarker.FACE_LANDMARKS_LEFT_EYEBROW,
+          { color: "#30FF30", lineWidth: featureWidth }
+        );
+
+        if (isMasked) {
+          targetCtx.fillStyle = "#22d3ee";
+          const dotRadius = faces.length > 25 ? 1.4 : 2.2;
+          for (const ptIdx of UPPER_FACE_INDICES) {
+            const pt = face.landmarks[ptIdx];
+            if (!pt) continue;
+            targetCtx.beginPath();
+            targetCtx.arc(pt.x * w, pt.y * h, dotRadius, 0, Math.PI * 2);
+            targetCtx.fill();
+          }
+        } else {
+          targetDrawingUtils.drawConnectors(
+            face.landmarks,
+            FaceLandmarker.FACE_LANDMARKS_LIPS,
+            { color: "#E0E0E0", lineWidth: faces.length > 25 ? 1.0 : 1.5 }
+          );
+        }
+      } else if (face.landmarks68) {
+        const lm68 = face.landmarks68;
+        const drawChain = (indices, color, lineWidth, closed = false) => {
+          targetCtx.beginPath();
+          indices.forEach((pIdx, k) => {
+            const pt = lm68[pIdx];
+            if (!pt) return;
+            if (k === 0) targetCtx.moveTo(pt.x * w, pt.y * h);
+            else targetCtx.lineTo(pt.x * w, pt.y * h);
+          });
+          if (closed) targetCtx.closePath();
+          targetCtx.strokeStyle = color;
+          targetCtx.lineWidth = lineWidth;
+          targetCtx.stroke();
+        };
+        const lw = faces.length > 25 ? 1.1 : 1.7;
+        drawChain([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], "#38bdf8", lw);
+        drawChain([17, 18, 19, 20, 21], "#FF3030", lw);
+        drawChain([22, 23, 24, 25, 26], "#30FF30", lw);
+        drawChain([27, 28, 29, 30], "#22d3ee", lw);
+        drawChain([31, 32, 33, 34, 35], "#22d3ee", lw);
+        drawChain([36, 37, 38, 39, 40, 41], "#FF3030", lw, true);
+        drawChain([42, 43, 44, 45, 46, 47], "#30FF30", lw, true);
+        if (!isMasked) {
+          drawChain([48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59], "#E0E0E0", lw, true);
+        }
+      } else if (face.keypoints) {
+        targetCtx.fillStyle = "#fbbf24";
+        for (const kp of face.keypoints) {
+          targetCtx.beginPath();
+          targetCtx.arc(kp.x * w, kp.y * h, faces.length > 25 ? 2.5 : 4, 0, Math.PI * 2);
+          targetCtx.fill();
+        }
+      }
+    }
+
+    // Bounding Box
+    const bx = face.bbox.xMin * w;
+    const by = face.bbox.yMin * h;
+    const bw = (face.bbox.xMax - face.bbox.xMin) * w;
+    const bh = (face.bbox.yMax - face.bbox.yMin) * h;
+
+    const isDenseCrowd = faces.length >= 28 || bw < 62;
+    const isMediumGroup = !isDenseCrowd && (faces.length >= 12 || bw < 98);
+    const isSelected = faces.length > 1 && idx === selectedIdx && updateUI;
+
+    if (isSelected) {
+      targetCtx.strokeStyle = "#ffffff";
+      targetCtx.lineWidth = 2;
+      targetCtx.strokeRect(bx - 2.5, by - 2.5, bw + 5, bh + 5);
+    }
+
+    targetCtx.strokeStyle = boxColor;
+    targetCtx.lineWidth = isSelected ? 3.2 : isDenseCrowd ? 2.0 : 2.8;
+    targetCtx.strokeRect(bx, by, bw, bh);
+
+    // Top Identity / Mask Pills (adapted for single/medium/50+ dense crowds)
+    const rec = face.recognition || { name: "不明", similarity: 0, matched: false };
+    const badgeH = isDenseCrowd ? 15 : isMediumGroup ? 18 : 22;
+    const fontSpec = isDenseCrowd
+      ? "bold 10px system-ui, sans-serif"
+      : isMediumGroup
+        ? "bold 11px system-ui, sans-serif"
+        : "bold 13px system-ui, sans-serif";
+    const topY = Math.max(4, by - badgeH - 4);
+
+    let topPills;
+    const isProfileView = Boolean(face.pose?.isProfile);
+    const poseShort = isProfileView ? ` ${face.pose.poseLabel}` : "";
+    if (isDenseCrowd) {
+      const shortName = rec.matched ? `#${idx + 1} ${rec.name}` : `#${idx + 1}`;
+      topPills = [{ text: isMasked ? `${shortName} 😷` : shortName, bg: boxColor }];
+    } else if (isMediumGroup) {
+      const medName = rec.matched
+        ? `#${idx + 1} ${rec.name} (${rec.similarity}%)`
+        : `#${idx + 1} ${rec.name}`;
+      topPills = [{ text: `${medName}${isMasked ? " 😷" : ""}${isProfileView ? " 横顔" : ""}`, bg: boxColor }];
+    } else {
+      const fullName = rec.matched
+        ? `#${idx + 1} ${rec.name} (${rec.similarity}%)`
+        : `#${idx + 1} ${rec.name}`;
+      topPills = [
+        { text: fullName, bg: boxColor },
+        { text: isMasked ? "マスク着用" : "マスクなし", bg: isMasked ? "#f59e0b" : "#10b981" },
+      ];
+      if (isProfileView && poseShort) {
+        topPills.push({ text: face.pose.poseLabel, bg: "#38bdf8" });
+      }
+    }
+    drawPillRow(targetCtx, bx, bw, topY, badgeH, fontSpec, topPills, isMirrored);
+
+    // Bottom Emotion Pill
+    if ((!toggleEmotion || toggleEmotion.checked) && face.emotion) {
+      let emoText;
+      if (face.emotion.key === "unknown") {
+        emoText = isDenseCrowd || isMediumGroup
+          ? face.emotion.emoji
+          : `${face.emotion.emoji} ${face.emotion.labelJa}`;
+      } else if (isDenseCrowd) {
+        emoText = `${face.emotion.emoji} ${face.emotion.confidence}%`;
+      } else if (isMediumGroup) {
+        emoText = `${face.emotion.emoji} ${face.emotion.labelJa} ${face.emotion.confidence}%`;
+      } else {
+        emoText = `${face.emotion.emoji} ${face.emotion.labelJa} (${face.emotion.labelEn}) ${face.emotion.confidence}%`;
+      }
+
+      const emoTopY =
+        by + bh + 4 + badgeH <= h - 4
+          ? by + bh + 4
+          : Math.max(4, by + bh - badgeH - 4);
+      drawPillRow(
+        targetCtx,
+        bx,
+        bw,
+        emoTopY,
+        badgeH,
+        fontSpec,
+        [{ text: emoText, bg: face.emotion.color }],
+        isMirrored
+      );
+    }
+  });
+
+  targetCtx.restore();
+  if (updateUI) {
+    updateTelemetryUI(faces);
+  }
+}
+
+function handleCanvasFaceClick(e, targetCanvas, faces, isMirrored, isCamera) {
+  if (!faces || !faces.length) return;
+  const rect = targetCanvas.getBoundingClientRect();
+  const contentW = targetCanvas.width;
+  const contentH = targetCanvas.height;
+  if (!contentW || !contentH || !rect.width || !rect.height) return;
+
+  const scale = Math.min(rect.width / contentW, rect.height / contentH);
+  const drawW = contentW * scale;
+  const drawH = contentH * scale;
+  const offsetX = (rect.width - drawW) / 2;
+  const offsetY = (rect.height - drawH) / 2;
+
+  let normX = (e.clientX - rect.left - offsetX) / drawW;
+  const normY = (e.clientY - rect.top - offsetY) / drawH;
+  if (isMirrored) {
+    normX = 1 - normX;
+  }
+
+  let hitIdx = -1;
+  let bestDist = Infinity;
+
+  faces.forEach((f, idx) => {
+    const pad = 0.01;
+    const inside =
+      normX >= f.bbox.xMin - pad &&
+      normX <= f.bbox.xMax + pad &&
+      normY >= f.bbox.yMin - pad &&
+      normY <= f.bbox.yMax + pad;
+    const cx = (f.bbox.xMin + f.bbox.xMax) / 2;
+    const cy = (f.bbox.yMin + f.bbox.yMax) / 2;
+    const d = Math.hypot(normX - cx, normY - cy);
+    if (inside && d < bestDist) {
+      bestDist = d;
+      hitIdx = idx;
+    }
+  });
+
+  if (hitIdx < 0) {
+    let fallbackDist = 0.06;
+    faces.forEach((f, idx) => {
+      const cx = (f.bbox.xMin + f.bbox.xMax) / 2;
+      const cy = (f.bbox.yMin + f.bbox.yMax) / 2;
+      const d = Math.hypot(normX - cx, normY - cy);
+      if (d < fallbackDist) {
+        fallbackDist = d;
+        hitIdx = idx;
+      }
+    });
+  }
+
+  if (hitIdx >= 0) {
+    targetFaceSelect.value = String(hitIdx);
+    if (!isCamera) {
+      renderDetections(faces, false);
+    } else {
+      updateTelemetryUI(faces, true);
+    }
+  }
+}
+
+canvasElement.addEventListener("click", (e) => {
+  handleCanvasFaceClick(
+    e,
+    canvasElement,
+    currentDetections,
+    canvasElement.classList.contains("mirrored"),
+    activeCameras.length > 0
+  );
+});
+
+const BLENDSHAPE_JA_LABELS = {
+  browDownLeft: "左眉下げ",
+  browDownRight: "右眉下げ",
+  browInnerUp: "眉中央上げ",
+  browOuterUpLeft: "左眉外側上げ",
+  browOuterUpRight: "右眉外側上げ",
+  cheekPuff: "頬を膨らませる",
+  cheekSquintLeft: "左頬上げ",
+  cheekSquintRight: "右頬上げ",
+  eyeBlinkLeft: "左目まばたき",
+  eyeBlinkRight: "右目まばたき",
+  eyeLookDownLeft: "左目・下視線",
+  eyeLookDownRight: "右目・下視線",
+  eyeLookInLeft: "左目・内視線",
+  eyeLookInRight: "右目・内視線",
+  eyeLookOutLeft: "左目・外視線",
+  eyeLookOutRight: "右目・外視線",
+  eyeLookUpLeft: "左目・上視線",
+  eyeLookUpRight: "右目・上視線",
+  eyeSquintLeft: "左目を細める",
+  eyeSquintRight: "右目を細める",
+  eyeWideLeft: "左目を見開く",
+  eyeWideRight: "右目を見開く",
+  jawForward: "顎を前へ",
+  jawLeft: "顎を左へ",
+  jawOpen: "口を開ける",
+  jawRight: "顎を右へ",
+  mouthClose: "口を閉じる",
+  mouthDimpleLeft: "左えくぼ",
+  mouthDimpleRight: "右えくぼ",
+  mouthFrownLeft: "左口角下げ",
+  mouthFrownRight: "右口角下げ",
+  mouthFunnel: "口をすぼめる",
+  mouthLeft: "口を左へ",
+  mouthLowerDownLeft: "左下唇下げ",
+  mouthLowerDownRight: "右下唇下げ",
+  mouthPressLeft: "左唇を結ぶ",
+  mouthPressRight: "右唇を結ぶ",
+  mouthPucker: "口をとがらせる",
+  mouthRight: "口を右へ",
+  mouthRollLower: "下唇を巻き込む",
+  mouthRollUpper: "上唇を巻き込む",
+  mouthShrugLower: "下唇を上げる",
+  mouthShrugUpper: "上唇を上げる",
+  mouthSmileLeft: "左口角スマイル",
+  mouthSmileRight: "右口角スマイル",
+  mouthStretchLeft: "左口角を横に引く",
+  mouthStretchRight: "右口角を横に引く",
+  mouthUpperUpLeft: "左上唇上げ",
+  mouthUpperUpRight: "右上唇上げ",
+  noseSneerLeft: "左鼻しわ寄せ",
+  noseSneerRight: "右鼻しわ寄せ",
+};
+
+function updateTargetFaceDropdown(count) {
+  if (targetFaceSelect.dataset.lastCount === String(count)) return;
+  targetFaceSelect.dataset.lastCount = String(count);
+
+  const prevValue = targetFaceSelect.value;
+  const options = [];
+  const total = Math.max(1, count);
+  for (let i = 0; i < total; i++) {
+    options.push(`<option value="${i}">顔 #${i + 1}</option>`);
+  }
+  options.push(`<option value="all">検出された全員 (${count}人)</option>`);
+  targetFaceSelect.innerHTML = options.join("");
+  if (prevValue === "all" || Number(prevValue) < total) {
+    targetFaceSelect.value = prevValue;
+  }
+}
+
+telemetrySummary.addEventListener("mousedown", (e) => {
+  const row = e.target.closest("[data-face-idx]");
+  if (!row || !currentDetections.length) return;
+  const idx = row.getAttribute("data-face-idx");
+  if (idx !== null) {
+    targetFaceSelect.value = idx;
+    if (activeCameras.length === 0) {
+      renderDetections(currentDetections, false);
+    } else {
+      updateTelemetryUI(currentDetections, true);
+    }
+  }
+});
+
+function updateTelemetryUI(faces, force = false) {
+  if (!faces.length) {
+    const cam = getActiveCameraSlot();
+    telemetrySummary.textContent = cam
+      ? `${cam.label}: フレーム内の顔を待機中...`
+      : "フレーム内の顔を待機中...";
+    if (emotionPanel) emotionPanel.innerHTML = "";
+    blendshapesList.innerHTML = "";
+    return;
+  }
+
+  const nowMs = performance.now();
+  if (activeCameras.length > 0 && !force && nowMs - lastTelemetryUpdateMs < 140) {
+    return;
+  }
+  lastTelemetryUpdateMs = nowMs;
+
+  const activeCam = getActiveCameraSlot();
+  const camBannerHtml =
+    activeCameras.length > 1 && activeCam
+      ? `<div style="font-size:0.75rem;color:#93c5fd;margin-bottom:0.35rem;font-weight:600;">選択カメラ: ${escapeHtml(activeCam.label)} (${faces.length}人 / 全${activeCameras.length}台合計 ${activeCameras.reduce((a, c) => a + c.detections.length, 0)}人)</div>`
+      : "";
+
+  const selectedIdx = getSelectedFaceIndex(faces.length);
+  const prevScrollTop = telemetrySummary.scrollTop;
+
+  telemetrySummary.innerHTML =
+    camBannerHtml +
+    faces
+      .map((f, idx) => {
+      const isMasked = f.maskInfo?.isMasked;
+      const maskBadge = isMasked
+        ? `<span style="color:#fbbf24;font-weight:700;">[マスク ${f.maskInfo.confidence}%]</span>`
+        : `<span style="color:#34d399;font-weight:700;">[素顔 ${f.maskInfo.confidence}%]</span>`;
+
+      const recStr = f.recognition?.matched
+        ? `<strong style="color:#fff;">${escapeHtml(f.recognition.name)}</strong> (${f.recognition.similarity}%)`
+        : `<span style="color:#94a3b8;">${escapeHtml(f.recognition?.name || "不明")}</span>`;
+
+      const emoTag = f.emotion
+        ? `<span style="color:${f.emotion.color};font-weight:700;">${f.emotion.emoji} ${escapeHtml(f.emotion.labelJa)}${f.emotion.confidence ? ` ${f.emotion.confidence}%` : ""}</span>`
+        : "";
+
+      const poseLabel = f.pose?.poseLabel || "正面";
+      const engineTag =
+        f.source === "ssd-profile"
+          ? "SSD横顔"
+          : f.source === "mesh-478"
+            ? "478Mesh"
+            : "Blaze";
+      const poseTag = `<span style="color:${f.pose?.isProfile ? "#38bdf8" : "#94a3b8"};font-size:0.74rem;">[${escapeHtml(poseLabel)}・${engineTag}]</span>`;
+
+      const candidates =
+        faces.length <= 10 && (f.allScores || []).length > 0
+          ? `<div style="font-size:0.71rem;color:#939bb2;">候補 → ${(f.allScores || [])
+              .slice(0, 3)
+              .map((c) => `${escapeHtml(c.person)}:${c.score}%`)
+              .join(", ")}</div>`
+          : "";
+
+      const selectedCls = idx === selectedIdx ? " selected" : "";
+      return `<div class="telemetry-face-item${selectedCls}" data-face-idx="${idx}" title="クリックして顔 #${idx + 1} の感情詳細を表示">
+        <strong>#${idx + 1}:</strong> ${recStr} ${maskBadge} ${poseTag} ${emoTag}
+        ${candidates}
+      </div>`;
+    })
+    .join("");
+  telemetrySummary.scrollTop = prevScrollTop;
+
+  const targetFace = faces[selectedIdx] || faces[0];
+
+  if (emotionPanel) {
+    let crowdSummaryHtml = "";
+    if (faces.length > 1) {
+      const counts = Object.create(null);
+      for (const f of faces) {
+        const k = f.emotion?.key;
+        if (k && k !== "unknown") {
+          counts[k] = (counts[k] || 0) + 1;
+        }
+      }
+      const chips = EMOTION_KEYS.filter((k) => counts[k] > 0)
+        .sort((a, b) => counts[b] - counts[a])
+        .map((k) => {
+          const def = EMOTION_DEFS[k];
+          return `<span class="crowd-emo-chip" style="border-color:${def.color}55;">${def.emoji} ${def.labelJa} <strong>${counts[k]}人</strong></span>`;
+        })
+        .join("");
+      if (chips) {
+        crowdSummaryHtml = `<div class="crowd-emotion-summary"><span>全体感情 (${faces.length}人):</span>${chips}</div>`;
+      }
+    }
+
+    const emo = targetFace?.emotion;
+    if (emo) {
+      const barsHtml = (emo.breakdown || [])
+        .map(
+          (item, i) => `
+          <div class="emotion-row${i === 0 ? " active" : ""}">
+            <span class="emotion-name">${item.emoji} ${item.labelJa} (${item.labelEn})</span>
+            <div class="emotion-bar-track">
+              <div class="emotion-bar-fill" style="width:${item.pct}%;background:${item.color};"></div>
+            </div>
+            <span class="emotion-score">${item.pct}%</span>
+          </div>`
+        )
+        .join("");
+
+      emotionPanel.innerHTML = `
+        ${crowdSummaryHtml}
+        <div class="emotion-hero">
+          <div class="emotion-hero-left">
+            <span class="emotion-emoji">${emo.emoji}</span>
+            <div>
+              <div class="emotion-title">顔 #${selectedIdx + 1}: ${escapeHtml(emo.labelJa)} (${escapeHtml(emo.labelEn)})</div>
+              <div class="emotion-sub">${escapeHtml(emo.modeLabel)}</div>
+            </div>
+          </div>
+          <span class="emotion-conf" style="color:${emo.color};">${emo.confidence ? `${emo.confidence}%` : "--"}</span>
+        </div>
+        ${barsHtml ? `<div class="emotion-bars">${barsHtml}</div>` : ""}
+      `;
+    } else {
+      emotionPanel.innerHTML = crowdSummaryHtml;
+    }
+  }
+
+  const categories = targetFace?.blendshapes || [];
+  const topBlendshapes = [...categories]
+    .filter((c) => c.categoryName !== "_neutral")
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 5);
+
+  blendshapesList.innerHTML = topBlendshapes.length
+    ? `<div class="blendshapes-header">上位ブレンドシェイプ (微表情筋 — 顔 #${selectedIdx + 1})</div>` +
+      topBlendshapes
+        .map((b) => {
+          const label = BLENDSHAPE_JA_LABELS[b.categoryName] || b.categoryName;
+          return `
+          <div class="blend-row">
+            <span class="blend-name" title="${label} (${b.categoryName})">${label}</span>
+            <div class="blend-bar-track">
+              <div class="blend-bar-fill" style="width: ${(b.score * 100).toFixed(1)}%"></div>
+            </div>
+            <span class="blend-score">${(b.score * 100).toFixed(0)}%</span>
+          </div>`;
+        })
+        .join("")
+    : "";
+}
+
+toggleEmotion.addEventListener("change", () => {
+  if (activeCameras.length === 0 && currentDetections.length) {
+    renderDetections(currentDetections, false);
+  }
+});
+
+toggleMesh.addEventListener("change", () => {
+  if (activeCameras.length === 0 && currentDetections.length) {
+    renderDetections(currentDetections, false);
+  }
+});
+
+targetFaceSelect.addEventListener("change", () => {
+  if (!currentDetections.length) return;
+  if (activeCameras.length === 0) {
+    renderDetections(currentDetections, false);
+  } else {
+    updateTelemetryUI(currentDetections, true);
+  }
+});
+
+crowdTileCheckbox.addEventListener("change", async () => {
+  if (activeCameras.length === 0 && !uploadedImage.hidden && uploadedImage.naturalWidth > 0) {
+    imageDetections = await runHybridDetection(
+      uploadedImage,
+      false,
+      performance.now(),
+      null
+    );
+    currentDetections = imageDetections;
+    renderDetections(currentDetections, false);
+  }
+});
+
+// ============================================================================
+// 9. ENROLL / CAPTURE FACE SAMPLES (COMPACT FOR 50–100+ PEOPLE)
+// ============================================================================
+
+async function captureCurrentFaceSample() {
+  const ctx = getActiveTargetContext();
+  if (!ctx) return false;
+  const targetList = ctx.detections || [];
+  const liveDetections = targetList.filter((f) => !f.coasted);
+  if (!liveDetections.length) return false;
+
+  if (!deepNetReady && deepNetLoadPromise) {
+    await Promise.race([
+      deepNetLoadPromise,
+      new Promise((resolve) => setTimeout(resolve, 6000)),
+    ]);
+  }
+
+  const baseName = personNameInput.value.trim() || "人物_1";
+  const pose = sampleNoteSelect.value;
+  const targetVal = targetFaceSelect.value;
+
+  const { sourceElement, width, height, isVideo } = ctx;
+
+  const indicesToCapture =
+    targetVal === "all"
+      ? targetList.map((_, i) => i)
+      : [Math.min(Number(targetVal) || 0, targetList.length - 1)];
+
+  let capturedCount = 0;
+  for (const idx of indicesToCapture) {
+    const face = targetList[idx];
+    if (!face || face.coasted) continue;
+
+    const personLabel =
+      indicesToCapture.length > 1 ? `${baseName}_顔${idx + 1}` : baseName;
+
+    // Align crop for lazy JPEG thumbnail & fresh 128-D Deep ResNet descriptors
+    let thumbDataUrl = face.thumbDataUrl || null;
+    let deepDesc = face.deepDescriptor
+      ? face.deepDescriptor.map((v) => Number(v.toFixed(5)))
+      : null;
+    let flippedDeepDesc = null;
+
+    if (face.rEye && face.lEye && width && height) {
+      alignFaceToCanvas(
+        sourceElement,
+        face.rEye,
+        face.lEye,
+        width,
+        height,
+        face.bbox,
+        face.pose?.yawDeg || 0
+      );
+      thumbDataUrl = alignedCanvas.toDataURL("image/jpeg", 0.78);
+
+      if (deepNetReady) {
+        try {
+          if (face.facePx > 0 && face.facePx < 75) {
+            enhanceSmallFaceCrop(deepCropCtx, 150, 150);
+          }
+          const rawDesc = await faceApi.computeFaceDescriptor(deepCropCanvas);
+          if (rawDesc) {
+            deepDesc = Array.from(rawDesc).map((v) => Number(v.toFixed(5)));
+          }
+          const flipCanvas = getFlippedDeepCropCanvas();
+          const rawFlipDesc = await faceApi.computeFaceDescriptor(flipCanvas);
+          if (rawFlipDesc) {
+            flippedDeepDesc = Array.from(rawFlipDesc).map((v) => Number(v.toFixed(5)));
+          }
+        } catch (err) {
+          console.warn("Enrollment deep descriptor error:", err);
+        }
+      }
+    }
+
+    const landmarkCount = face.landmarks
+      ? face.landmarks.length
+      : face.landmarks68
+        ? face.landmarks68.length
+        : face.keypoints?.length ?? 0;
+
+    const sample = {
+      version: 3,
+      aspectFixed: true,
+      id: crypto.randomUUID ? crypto.randomUUID() : `sample_${Date.now()}_${idx}`,
+      person: personLabel,
+      pose: face.maskInfo?.isMasked ? "masked" : pose,
+      isMasked: Boolean(face.maskInfo?.isMasked),
+      yawDeg: Math.round(face.pose?.yawDeg || 0),
+      isProfile: Boolean(face.pose?.isProfile),
+      emotion:
+        face.emotion && face.emotion.key !== "unknown"
+          ? {
+              key: face.emotion.key,
+              labelJa: face.emotion.labelJa,
+              labelEn: face.emotion.labelEn,
+              emoji: face.emotion.emoji,
+              confidence: face.emotion.confidence,
+            }
+          : null,
+      timestamp: new Date().toISOString(),
+      landmarkCount,
+      thumbDataUrl,
+      deepDescriptor: deepDesc || null,
+      flippedDeepDescriptor: flippedDeepDesc || null,
+      periocularDescriptor: face.periocularDescriptor || null,
+      upperAppearance: face.upperAppearance,
+      fullAppearance: face.fullAppearance,
+      boneRatios: face.boneRatios,
+      landmarks: [],
+    };
+
+    capturedSamples.unshift(sample);
+    capturedCount++;
+  }
+
+  if (capturedCount === 0) return false;
+
+  invalidatePrototypeCache();
+  assignIdentitiesToAllFaces(targetList, isVideo);
+  renderDatasetList();
+  syncSamplesToServer();
+  return true;
+}
+
+captureBtn.addEventListener("click", () => {
+  captureCurrentFaceSample();
+});
+
+window.addEventListener("keydown", (e) => {
+  const tag = document.activeElement?.tagName;
+  if (e.code === "Space" && tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
+    e.preventDefault();
+    if (!captureBtn.disabled) captureCurrentFaceSample();
+  }
+});
+
+burstBtn.addEventListener("click", () => {
+  let count = 0;
+  let attempts = 0;
+  let capturing = false;
+  burstBtn.disabled = true;
+  const interval = setInterval(async () => {
+    if (capturing) return;
+    attempts++;
+    if (currentDetections.length > 0) {
+      capturing = true;
+      try {
+        const ok = await captureCurrentFaceSample();
+        if (ok) {
+          count++;
+          burstBtn.textContent = `登録中 (${count}/5) 少し左右へ...`;
+        }
+      } finally {
+        capturing = false;
+      }
+    }
+    if (count >= 5 || attempts >= 10) {
+      clearInterval(interval);
+      burstBtn.textContent = "5連写登録（推奨）";
+      burstBtn.disabled = !currentDetections.length;
+    }
+  }, 420);
+});
+
+function renderDatasetList() {
+  sampleCountEl.textContent = capturedSamples.length;
+  const uniquePeople = new Set(capturedSamples.map((s) => s.person));
+  registeredPeopleCountEl.textContent = uniquePeople.size;
+
+  const hasSamples = capturedSamples.length > 0;
+  exportBtn.disabled = !hasSamples;
+  clearBtn.disabled = !hasSamples;
+
+  if (!hasSamples) {
+    datasetList.innerHTML = `<li class="empty-item">登録データがありません。名前を入力して「5連写登録（推奨）」をクリックしてください。</li>`;
+    return;
+  }
+
+  datasetList.innerHTML = capturedSamples
+    .map(
+      (s, idx) => `
+      <li class="dataset-item">
+        <div class="dataset-item-left">
+          ${
+            s.thumbDataUrl
+              ? `<img src="${s.thumbDataUrl}" class="sample-thumb" alt="${escapeHtml(s.person)}" />`
+              : ""
+          }
+          <div>
+            <strong>${escapeHtml(s.person)}</strong>
+            <span class="meta"> • ${s.isMasked ? "😷 マスク着用" : "🙂 マスクなし"}${s.emotion ? ` • ${s.emotion.emoji} ${escapeHtml(s.emotion.labelJa)}` : ""}</span>
+            <div class="meta">${s.deepDescriptor ? "128D-ResNet + HOG" : "高精度HOG"} • ${new Date(s.timestamp).toLocaleTimeString("ja-JP")}</div>
+          </div>
+        </div>
+        <button class="btn secondary small" data-remove="${idx}">削除</button>
+      </li>`
+    )
+    .join("");
+
+  datasetList.querySelectorAll("[data-remove]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.getAttribute("data-remove"));
+      capturedSamples.splice(idx, 1);
+      invalidatePrototypeCache();
+      renderDatasetList();
+      syncSamplesToServer();
+    });
+  });
+}
+
+exportBtn.addEventListener("click", () => {
+  if (!capturedSamples.length) return;
+  const blob = new Blob([JSON.stringify(capturedSamples, null, 2)], {
+    type: "application/json",
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  const safeName = (personNameInput.value.trim() || "face_data")
+    .replace(/[\\/:*?"<>|\s]+/g, "_");
+  a.href = url;
+  a.download = `${safeName}_dataset.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+});
+
+clearBtn.addEventListener("click", () => {
+  capturedSamples.length = 0;
+  invalidatePrototypeCache();
+  renderDatasetList();
+  syncSamplesToServer();
+});
+
+function escapeHtml(str) {
+  return String(str).replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  }[c]));
+}
+
+// ============================================================================
+// 10. LECTURE EMOTION ANALYTICS (RECORDING, SCORING, CHARTS & EXPORT)
+// ============================================================================
+
+const lectureStatusBadge = document.getElementById("lecture-status-badge");
+const lectureTitleInput = document.getElementById("lecture-title-input");
+const lectureIntervalSelect = document.getElementById("lecture-interval-select");
+const lectureToggleBtn = document.getElementById("lecture-toggle-btn");
+const lectureSnapBtn = document.getElementById("lecture-snap-btn");
+const lectureExportCsvBtn = document.getElementById("lecture-export-csv-btn");
+const lectureExportJsonBtn = document.getElementById("lecture-export-json-btn");
+const lectureResetBtn = document.getElementById("lecture-reset-btn");
+
+const lectureScoreVal = document.getElementById("lecture-score-val");
+const lectureVerdictBadge = document.getElementById("lecture-verdict-badge");
+const lectureMetaInfo = document.getElementById("lecture-meta-info");
+const lectureGoodPctEl = document.getElementById("lecture-good-pct");
+const lectureNeutralPctEl = document.getElementById("lecture-neutral-pct");
+const lectureBadPctEl = document.getElementById("lecture-bad-pct");
+
+const ratioBarGood = document.getElementById("ratio-bar-good");
+const ratioBarNeutral = document.getElementById("ratio-bar-neutral");
+const ratioBarBad = document.getElementById("ratio-bar-bad");
+const legendGood = document.getElementById("legend-good");
+const legendNeutral = document.getElementById("legend-neutral");
+const legendBad = document.getElementById("legend-bad");
+const lectureTimerText = document.getElementById("lecture-timer-text");
+const lecturePieMode = document.getElementById("lecture-pie-mode");
+
+const lectureHistoryCount = document.getElementById("lecture-history-count");
+const lectureHistoryList = document.getElementById("lecture-history-list");
+const lectureClearHistoryBtn = document.getElementById("lecture-clear-history-btn");
+
+const LECTURE_STORAGE_KEY = "face_recognition_lecture_sessions_v1";
+
+let savedLectures = [];
+let activeLecture = null;
+let lectureRecording = false;
+let lectureSampleTimer = null;
+let lectureClockTimer = null;
+let timelineChart = null;
+let doughnutChart = null;
+
+function formatElapsedTime(totalSeconds) {
+  const s = Math.max(0, Math.floor(totalSeconds || 0));
+  const mins = String(Math.floor(s / 60)).padStart(2, "0");
+  const secs = String(s % 60).padStart(2, "0");
+  return `${mins}:${secs}`;
+}
+
+function getDefaultLectureTitle() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  const hh = String(now.getHours()).padStart(2, "0");
+  const mm = String(now.getMinutes()).padStart(2, "0");
+  return `講義レポート ${y}/${m}/${d} ${hh}:${mm}`;
+}
+
+function createEmptyLectureSession() {
+  return {
+    id: `lec_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    title: lectureTitleInput?.value.trim() || getDefaultLectureTitle(),
+    startedAt: new Date().toISOString(),
+    endedAt: null,
+    intervalSec: parseInt(lectureIntervalSelect?.value, 10) || 2,
+    timeline: [],
+    summary: null,
+  };
+}
+
+function summarizeLectureTimeline(timeline) {
+  if (!timeline || timeline.length === 0) {
+    return {
+      sampleCount: 0,
+      avgFaceCount: 0,
+      goodPct: 0,
+      neutralPct: 0,
+      badPct: 0,
+      lectureScore: null,
+      verdictLabel: "データなし",
+      verdictClass: "",
+      avgEmotions: Object.fromEntries(EMOTION_KEYS.map((k) => [k, 0])),
+    };
+  }
+
+  let totalWeight = 0;
+  let faceSum = 0;
+  let goodSum = 0;
+  let neutralSum = 0;
+  let badSum = 0;
+  const emoSums = Object.fromEntries(EMOTION_KEYS.map((k) => [k, 0]));
+
+  for (const snap of timeline) {
+    const w = snap.faceCount || 1;
+    totalWeight += w;
+    faceSum += snap.faceCount || 0;
+    goodSum += snap.goodPct * w;
+    neutralSum += snap.neutralPct * w;
+    badSum += snap.badPct * w;
+    for (const k of EMOTION_KEYS) {
+      emoSums[k] += ((snap.emotions && snap.emotions[k]) || 0) * w;
+    }
+  }
+
+  const goodPct = Math.round(goodSum / totalWeight);
+  const neutralPct = Math.round(neutralSum / totalWeight);
+  const badPct = Math.max(0, 100 - goodPct - neutralPct);
+
+  // Lecture quality score (0-100%):
+  // Positive/Engaged = 100%, Attentive Neutral = 60%, Negative/Disengaged = 0%
+  const lectureScore = Math.max(
+    0,
+    Math.min(100, Math.round(goodPct * 1.0 + neutralPct * 0.6))
+  );
+
+  let verdictLabel = "改善の余地あり";
+  let verdictClass = "poor";
+  if (lectureScore >= 75) {
+    verdictLabel = "素晴らしい講義";
+    verdictClass = "excellent";
+  } else if (lectureScore >= 60) {
+    verdictLabel = "良好な講義";
+    verdictClass = "good";
+  } else if (lectureScore >= 45) {
+    verdictLabel = "普通・標準的";
+    verdictClass = "average";
+  }
+
+  const avgEmotions = {};
+  for (const k of EMOTION_KEYS) {
+    avgEmotions[k] = emoSums[k] / totalWeight;
+  }
+
+  return {
+    sampleCount: timeline.length,
+    avgFaceCount: Math.round((faceSum / timeline.length) * 10) / 10,
+    goodPct,
+    neutralPct,
+    badPct,
+    lectureScore,
+    verdictLabel,
+    verdictClass,
+    avgEmotions,
+  };
+}
+
+function recordLectureSnapshot(showEmptyNotice = false) {
+  let validFaces = [];
+  if (activeCameras.length > 0) {
+    const seenNamedPeople = new Set();
+    for (const cam of activeCameras) {
+      for (const f of cam.detections) {
+        if (!f.emotion || !f.emotion.smoothedRaw) continue;
+        if (f.recognition?.matched && f.recognition.name) {
+          if (seenNamedPeople.has(f.recognition.name)) continue;
+          seenNamedPeople.add(f.recognition.name);
+        }
+        validFaces.push(f);
+      }
+    }
+  } else {
+    validFaces = currentDetections.filter(
+      (f) => f.emotion && f.emotion.smoothedRaw
+    );
+  }
+  if (validFaces.length === 0) {
+    if (showEmptyNotice && lectureStatusBadge && !lectureRecording) {
+      lectureStatusBadge.textContent = "顔が未検出のため記録できません";
+      lectureStatusBadge.className = "badge loading";
+      setTimeout(() => {
+        if (!lectureRecording) {
+          lectureStatusBadge.textContent = "待機中";
+          lectureStatusBadge.className = "badge idle";
+        }
+      }, 2200);
+    }
+    return false;
+  }
+
+  if (!activeLecture) {
+    activeLecture = createEmptyLectureSession();
+  }
+
+  const avg = Object.fromEntries(EMOTION_KEYS.map((k) => [k, 0]));
+  for (const face of validFaces) {
+    for (const k of EMOTION_KEYS) {
+      avg[k] += face.emotion.smoothedRaw[k] || 0;
+    }
+  }
+  for (const k of EMOTION_KEYS) {
+    avg[k] = Number((avg[k] / validFaces.length).toFixed(4));
+  }
+
+  const goodPct = Math.round((avg.happy + avg.surprised) * 100);
+  const neutralPct = Math.round(avg.neutral * 100);
+  const badPct = Math.max(0, 100 - goodPct - neutralPct);
+
+  const nowMs = Date.now();
+  const startMs = new Date(activeLecture.startedAt).getTime();
+  const elapsedSec = Math.max(0, Math.round((nowMs - startMs) / 1000));
+
+  activeLecture.timeline.push({
+    t: nowMs,
+    elapsedSec,
+    faceCount: validFaces.length,
+    emotions: avg,
+    goodPct,
+    neutralPct,
+    badPct,
+  });
+
+  activeLecture.summary = summarizeLectureTimeline(activeLecture.timeline);
+  updateLectureDashboard();
+  return true;
+}
+
+function initLectureCharts() {
+  if (typeof window.Chart === "undefined") return;
+
+  const timelineCanvas = document.getElementById("lecture-timeline-chart");
+  const doughnutCanvas = document.getElementById("lecture-doughnut-chart");
+  if (!timelineCanvas || !doughnutCanvas) return;
+
+  if (!timelineChart) {
+    timelineChart = new window.Chart(timelineCanvas.getContext("2d"), {
+      type: "line",
+      data: {
+        labels: [],
+        datasets: [
+          {
+            label: "良い (%)",
+            data: [],
+            borderColor: "#10b981",
+            backgroundColor: "rgba(16, 185, 129, 0.14)",
+            fill: true,
+            tension: 0.3,
+            pointRadius: 2,
+          },
+          {
+            label: "平常 (%)",
+            data: [],
+            borderColor: "#94a3b8",
+            backgroundColor: "rgba(148, 163, 184, 0.08)",
+            fill: false,
+            tension: 0.3,
+            pointRadius: 2,
+          },
+          {
+            label: "悪い (%)",
+            data: [],
+            borderColor: "#ef4444",
+            backgroundColor: "rgba(239, 68, 68, 0.14)",
+            fill: true,
+            tension: 0.3,
+            pointRadius: 2,
+          },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        animation: { duration: 200 },
+        interaction: { mode: "index", intersect: false },
+        plugins: {
+          legend: {
+            labels: { color: "#cbd5e1", boxWidth: 12, font: { size: 11 } },
+          },
+        },
+        scales: {
+          x: {
+            ticks: { color: "#939bb2", maxTicksLimit: 10 },
+            grid: { color: "rgba(255,255,255,0.05)" },
+          },
+          y: {
+            min: 0,
+            max: 100,
+            ticks: {
+              color: "#939bb2",
+              callback: (v) => `${v}%`,
+            },
+            grid: { color: "rgba(255,255,255,0.06)" },
+          },
+        },
+      },
+    });
+  }
+
+  if (!doughnutChart) {
+    doughnutChart = new window.Chart(doughnutCanvas.getContext("2d"), {
+      type: "doughnut",
+      data: {
+        labels: ["良い (%)", "平常 (%)", "悪い (%)"],
+        datasets: [
+          {
+            data: [0, 0, 0],
+            backgroundColor: ["#10b981", "#64748b", "#ef4444"],
+            borderColor: "#10131a",
+            borderWidth: 2,
+          },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        cutout: "58%",
+        animation: { duration: 200 },
+        plugins: {
+          legend: {
+            position: "bottom",
+            labels: { color: "#cbd5e1", boxWidth: 11, font: { size: 11 } },
+          },
+        },
+      },
+    });
+  }
+}
+
+function updateLectureDashboard() {
+  initLectureCharts();
+
+  const timeline = activeLecture ? activeLecture.timeline : [];
+  const summary = activeLecture
+    ? activeLecture.summary || summarizeLectureTimeline(timeline)
+    : summarizeLectureTimeline([]);
+
+  const hasData = timeline.length > 0;
+
+  if (lectureExportCsvBtn) lectureExportCsvBtn.disabled = !hasData;
+  if (lectureExportJsonBtn) lectureExportJsonBtn.disabled = !hasData;
+  if (lectureResetBtn) lectureResetBtn.disabled = !hasData && !lectureRecording;
+
+  if (lectureScoreVal) {
+    lectureScoreVal.textContent =
+      summary.lectureScore !== null ? `${summary.lectureScore}%` : "--%";
+  }
+  if (lectureVerdictBadge) {
+    lectureVerdictBadge.textContent = summary.verdictLabel;
+    lectureVerdictBadge.className = `verdict-pill ${summary.verdictClass}`.trim();
+  }
+  if (lectureMetaInfo) {
+    lectureMetaInfo.textContent = `サンプル数: ${summary.sampleCount}件 • 平均人数: ${summary.avgFaceCount}人`;
+  }
+
+  if (lectureGoodPctEl) lectureGoodPctEl.textContent = `${summary.goodPct}%`;
+  if (lectureNeutralPctEl) lectureNeutralPctEl.textContent = `${summary.neutralPct}%`;
+  if (lectureBadPctEl) lectureBadPctEl.textContent = `${summary.badPct}%`;
+
+  if (ratioBarGood) ratioBarGood.style.width = `${summary.goodPct}%`;
+  if (ratioBarNeutral) ratioBarNeutral.style.width = `${summary.neutralPct}%`;
+  if (ratioBarBad) ratioBarBad.style.width = `${summary.badPct}%`;
+  if (legendGood) legendGood.textContent = `${summary.goodPct}%`;
+  if (legendNeutral) legendNeutral.textContent = `${summary.neutralPct}%`;
+  if (legendBad) legendBad.textContent = `${summary.badPct}%`;
+
+  if (lectureTimerText && !lectureRecording) {
+    const lastSec = hasData ? timeline[timeline.length - 1].elapsedSec : 0;
+    lectureTimerText.textContent = `経過時間: ${formatElapsedTime(lastSec)}`;
+  }
+
+  if (timelineChart) {
+    timelineChart.data.labels = timeline.map((p) => formatElapsedTime(p.elapsedSec));
+    timelineChart.data.datasets[0].data = timeline.map((p) => p.goodPct);
+    timelineChart.data.datasets[1].data = timeline.map((p) => p.neutralPct);
+    timelineChart.data.datasets[2].data = timeline.map((p) => p.badPct);
+    timelineChart.update("none");
+  }
+
+  if (doughnutChart) {
+    const mode = lecturePieMode ? lecturePieMode.value : "sentiment";
+    if (mode === "emotions") {
+      doughnutChart.data.labels = EMOTION_KEYS.map(
+        (k) => `${EMOTION_DEFS[k].emoji} ${EMOTION_DEFS[k].labelJa}`
+      );
+      doughnutChart.data.datasets[0].data = EMOTION_KEYS.map((k) =>
+        Math.round((summary.avgEmotions[k] || 0) * 100)
+      );
+      doughnutChart.data.datasets[0].backgroundColor = EMOTION_KEYS.map(
+        (k) => EMOTION_DEFS[k].color
+      );
+    } else {
+      doughnutChart.data.labels = ["良い (%)", "平常 (%)", "悪い (%)"];
+      doughnutChart.data.datasets[0].data = [
+        summary.goodPct,
+        summary.neutralPct,
+        summary.badPct,
+      ];
+      doughnutChart.data.datasets[0].backgroundColor = [
+        "#10b981",
+        "#64748b",
+        "#ef4444",
+      ];
+    }
+    doughnutChart.update("none");
+  }
+}
+
+async function loadLecturesFromServer() {
+  try {
+    const res = await fetch("/api/lectures");
+    if (res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data)) {
+        savedLectures = data;
+        renderLectureHistory();
+        return;
+      }
+    }
+  } catch (err) {
+    console.warn("Could not load lectures from server, falling back to localStorage:", err);
+  }
+  try {
+    const raw = localStorage.getItem(LECTURE_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) savedLectures = parsed;
+    }
+  } catch {
+    savedLectures = [];
+  }
+  renderLectureHistory();
+}
+
+async function syncLecturesToServer() {
+  try {
+    localStorage.setItem(LECTURE_STORAGE_KEY, JSON.stringify(savedLectures));
+  } catch {
+    // Ignore storage quota errors
+  }
+  try {
+    await fetch("/api/lectures", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(savedLectures, null, 2),
+    });
+  } catch (err) {
+    console.warn("Could not sync lectures to server:", err);
+  }
+}
+
+function renderLectureHistory() {
+  if (!lectureHistoryList || !lectureHistoryCount) return;
+
+  lectureHistoryCount.textContent = savedLectures.length;
+  if (lectureClearHistoryBtn) {
+    lectureClearHistoryBtn.disabled = savedLectures.length === 0;
+  }
+
+  if (savedLectures.length === 0) {
+    lectureHistoryList.innerHTML = `<li class="empty-item">保存された講義データはまだありません。「講義記録を開始」して終了すると自動保存されます。</li>`;
+    return;
+  }
+
+  lectureHistoryList.innerHTML = savedLectures
+    .map((lec, idx) => {
+      const s = lec.summary || summarizeLectureTimeline(lec.timeline);
+      const isSelected = activeLecture && activeLecture.id === lec.id;
+      const dateStr = new Date(lec.startedAt).toLocaleString("ja-JP", {
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      return `
+        <li class="lecture-history-item ${isSelected ? "active" : ""}">
+          <div>
+            <strong>${escapeHtml(lec.title)}</strong>
+            <span class="verdict-pill ${s.verdictClass}" style="margin-left:0.4rem;">スコア ${s.lectureScore ?? "--"}% (${escapeHtml(s.verdictLabel)})</span>
+            <div class="lecture-history-meta">
+              ${dateStr} • 良い ${s.goodPct}% / 平常 ${s.neutralPct}% / 悪い ${s.badPct}% • ${s.sampleCount}サンプル (平均${s.avgFaceCount}人)
+            </div>
+          </div>
+          <div class="lecture-history-actions">
+            <button class="btn secondary small" data-load-lecture="${idx}">グラフ表示</button>
+            <button class="btn danger small" data-del-lecture="${idx}">削除</button>
+          </div>
+        </li>
+      `;
+    })
+    .join("");
+
+  lectureHistoryList.querySelectorAll("[data-load-lecture]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (lectureRecording) stopLectureRecording(true);
+      const idx = Number(btn.getAttribute("data-load-lecture"));
+      const target = savedLectures[idx];
+      if (!target) return;
+      activeLecture = target;
+      if (lectureTitleInput) lectureTitleInput.value = target.title;
+      updateLectureDashboard();
+      renderLectureHistory();
+    });
+  });
+
+  lectureHistoryList.querySelectorAll("[data-del-lecture]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.getAttribute("data-del-lecture"));
+      const removed = savedLectures.splice(idx, 1)[0];
+      if (activeLecture && removed && activeLecture.id === removed.id) {
+        activeLecture = null;
+        updateLectureDashboard();
+      }
+      renderLectureHistory();
+      syncLecturesToServer();
+    });
+  });
+}
+
+function startLectureRecording() {
+  activeLecture = createEmptyLectureSession();
+  lectureRecording = true;
+
+  if (lectureToggleBtn) {
+    lectureToggleBtn.textContent = "記録停止・保存";
+    lectureToggleBtn.className = "btn danger";
+  }
+  if (lectureStatusBadge) {
+    lectureStatusBadge.textContent = "● 記録中";
+    lectureStatusBadge.className = "badge recording";
+  }
+
+  // Record an immediate initial sample if faces are visible
+  recordLectureSnapshot(false);
+  updateLectureDashboard();
+
+  const intervalMs = (activeLecture.intervalSec || 2) * 1000;
+  lectureSampleTimer = setInterval(() => {
+    recordLectureSnapshot(false);
+  }, intervalMs);
+
+  lectureClockTimer = setInterval(() => {
+    if (!activeLecture || !lectureTimerText) return;
+    const elapsed = Math.round(
+      (Date.now() - new Date(activeLecture.startedAt).getTime()) / 1000
+    );
+    lectureTimerText.textContent = `経過時間: ${formatElapsedTime(elapsed)}`;
+    if (lectureStatusBadge) {
+      lectureStatusBadge.textContent = `● 記録中 ${formatElapsedTime(elapsed)} (${activeLecture.timeline.length}件)`;
+    }
+  }, 500);
+}
+
+function stopLectureRecording(saveToHistory = true) {
+  lectureRecording = false;
+  if (lectureSampleTimer) {
+    clearInterval(lectureSampleTimer);
+    lectureSampleTimer = null;
+  }
+  if (lectureClockTimer) {
+    clearInterval(lectureClockTimer);
+    lectureClockTimer = null;
+  }
+
+  if (lectureToggleBtn) {
+    lectureToggleBtn.textContent = "講義記録を開始";
+    lectureToggleBtn.className = "btn accent";
+  }
+  if (lectureStatusBadge) {
+    lectureStatusBadge.textContent = "待機中";
+    lectureStatusBadge.className = "badge idle";
+  }
+
+  if (activeLecture) {
+    activeLecture.title =
+      lectureTitleInput?.value.trim() || activeLecture.title || getDefaultLectureTitle();
+    activeLecture.endedAt = new Date().toISOString();
+    activeLecture.summary = summarizeLectureTimeline(activeLecture.timeline);
+
+    if (saveToHistory && activeLecture.timeline.length > 0) {
+      const existingIdx = savedLectures.findIndex((l) => l.id === activeLecture.id);
+      if (existingIdx >= 0) {
+        savedLectures[existingIdx] = activeLecture;
+      } else {
+        savedLectures.unshift(activeLecture);
+      }
+      renderLectureHistory();
+      syncLecturesToServer();
+    }
+  }
+  updateLectureDashboard();
+}
+
+function exportActiveLectureJson() {
+  if (!activeLecture || activeLecture.timeline.length === 0) return;
+  const payload = {
+    ...activeLecture,
+    summary: summarizeLectureTimeline(activeLecture.timeline),
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], {
+    type: "application/json",
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  const safeName = (payload.title || "lecture_emotion").replace(/[\\/:*?"<>|\s]+/g, "_");
+  a.href = url;
+  a.download = `${safeName}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+function exportActiveLectureCsv() {
+  if (!activeLecture || activeLecture.timeline.length === 0) return;
+  const summary = summarizeLectureTimeline(activeLecture.timeline);
+  const lines = [
+    `# Lecture Title,${activeLecture.title.replace(/,/g, " ")}`,
+    `# Lecture Score (%),${summary.lectureScore ?? 0}`,
+    `# Good (%),${summary.goodPct},Neutral (%),${summary.neutralPct},Bad (%),${summary.badPct}`,
+    "elapsedSec,timeLabel,faceCount,goodPct,neutralPct,badPct,happyPct,surprisedPct,neutralEmoPct,sadPct,angryPct,fearfulPct,disgustedPct",
+  ];
+
+  for (const row of activeLecture.timeline) {
+    const e = row.emotions || {};
+    lines.push(
+      [
+        row.elapsedSec,
+        formatElapsedTime(row.elapsedSec),
+        row.faceCount,
+        row.goodPct,
+        row.neutralPct,
+        row.badPct,
+        Math.round((e.happy || 0) * 100),
+        Math.round((e.surprised || 0) * 100),
+        Math.round((e.neutral || 0) * 100),
+        Math.round((e.sad || 0) * 100),
+        Math.round((e.angry || 0) * 100),
+        Math.round((e.fearful || 0) * 100),
+        Math.round((e.disgusted || 0) * 100),
+      ].join(",")
+    );
+  }
+
+  // Prepend UTF-8 BOM for Excel compatibility with Japanese headers/titles
+  const blob = new Blob(["\uFEFF" + lines.join("\n")], {
+    type: "text/csv;charset=utf-8",
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  const safeName = (activeLecture.title || "lecture_emotion").replace(/[\\/:*?"<>|\s]+/g, "_");
+  a.href = url;
+  a.download = `${safeName}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+if (lectureToggleBtn) {
+  lectureToggleBtn.addEventListener("click", () => {
+    if (lectureRecording) {
+      stopLectureRecording(true);
+    } else {
+      startLectureRecording();
+    }
+  });
+}
+
+if (lectureSnapBtn) {
+  lectureSnapBtn.addEventListener("click", () => {
+    recordLectureSnapshot(true);
+  });
+}
+
+if (lectureExportJsonBtn) {
+  lectureExportJsonBtn.addEventListener("click", exportActiveLectureJson);
+}
+
+if (lectureExportCsvBtn) {
+  lectureExportCsvBtn.addEventListener("click", exportActiveLectureCsv);
+}
+
+if (lectureResetBtn) {
+  lectureResetBtn.addEventListener("click", () => {
+    if (lectureRecording) stopLectureRecording(false);
+    activeLecture = null;
+    updateLectureDashboard();
+    renderLectureHistory();
+  });
+}
+
+if (lecturePieMode) {
+  lecturePieMode.addEventListener("change", () => {
+    updateLectureDashboard();
+  });
+}
+
+if (lectureClearHistoryBtn) {
+  lectureClearHistoryBtn.addEventListener("click", () => {
+    savedLectures = [];
+    renderLectureHistory();
+    syncLecturesToServer();
+  });
+}
+
+// Initialize lecture dashboard & load saved lecture sessions on startup
+initLectureCharts();
+updateLectureDashboard();
+loadLecturesFromServer();

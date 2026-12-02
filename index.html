@@ -30,7 +30,7 @@
         </label>
         <button id="refresh-cameras-btn" class="btn secondary small" title="接続カメラを再スキャン">↻</button>
         <button id="add-camera-btn" class="btn secondary" disabled title="別の接続カメラを同時に追加表示します（最大4台）">+ カメラ追加</button>
-        <button id="external-cam-toggle-btn" class="btn secondary" disabled title="IPカメラ・スマホカメラ(MJPEG/JPEG URL)などの外部ネットワークカメラを追加します">🌐 外部IPカメラ</button>
+        <button id="external-cam-toggle-btn" class="btn secondary" disabled title="IPカメラ・スマホカメラ(MJPEG/JPEG URL)などの外部ネットワークカメラを追加します">外部IPカメラ</button>
         <label class="btn secondary file-label">
           画像アップロード
           <input type="file" id="image-upload" accept="image/*" hidden disabled />
@@ -44,6 +44,8 @@
             <option value="50" selected>50人</option>
             <option value="75">75人</option>
             <option value="100">100人</option>
+            <option value="150">150人</option>
+            <option value="200">200人</option>
           </select>
         </label>
 
@@ -67,8 +69,8 @@
           感情表示
         </label>
 
-        <label class="toggle-label" title="集合写真や広い教室など、50人以上の小さく写る顔を分割タイル走査で高精細に検出します（画像アップロード時は自動有効）">
-          <input type="checkbox" id="crowd-tile-mode" />
+        <label class="toggle-label" title="集合写真や広い教室など、50人以上の小さく写る顔を分割タイル走査で高精細に検出します（大人数検出のため既定で有効。近距離で最大FPSが必要な場合はオフにできます）">
+          <input type="checkbox" id="crowd-tile-mode" checked />
           広角・大人数タイル検出
         </label>
       </div>
@@ -106,7 +108,7 @@
       <!-- Sensitivity Controls -->
       <div class="sensitivity-bar">
         <label for="confidence-slider">
-          検出感度 (<strong id="confidence-val">0.15</strong>)
+          検出感度 (<strong id="confidence-val">0.25</strong>)
         </label>
         <input
           type="range"
@@ -114,7 +116,7 @@
           min="0.05"
           max="0.70"
           step="0.05"
-          value="0.15"
+          value="0.25"
         />
         <label for="threshold-slider" style="margin-left: 0.75rem;">
           一致判定の厳しさ (<strong id="threshold-val">55%</strong>)

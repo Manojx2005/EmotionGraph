@@ -82,6 +82,7 @@ const drawingUtils = new DrawingUtils(canvasCtx);
 
 const MAX_CAMERAS = 4;
 const MAX_NEURAL_PER_VIDEO_FRAME = 2;
+const MAX_EXPR_PER_VIDEO_FRAME = 10;
 
 function invalidatePrototypeCache() {
   cachedPrototypes = null;
@@ -112,6 +113,20 @@ const ssdCtx = ssdCanvas.getContext("2d");
 
 const profileCropCanvas = document.createElement("canvas");
 const profileCropCtx = profileCropCanvas.getContext("2d");
+profileCropCtx.imageSmoothingEnabled = true;
+profileCropCtx.imageSmoothingQuality = "high";
+
+const exprCropCanvas = document.createElement("canvas");
+exprCropCanvas.width = 128;
+exprCropCanvas.height = 128;
+const exprCropCtx = exprCropCanvas.getContext("2d", { willReadFrequently: true });
+exprCropCtx.imageSmoothingEnabled = true;
+exprCropCtx.imageSmoothingQuality = "high";
+
+const flipExprCanvas = document.createElement("canvas");
+flipExprCanvas.width = 128;
+flipExprCanvas.height = 128;
+const flipExprCtx = flipExprCanvas.getContext("2d");
 
 const tileCanvas = document.createElement("canvas");
 const tileCtx = tileCanvas.getContext("2d");
@@ -154,11 +169,25 @@ const PERSON_COLORS = [
   "#fb923c",
 ];
 
+function getEngineConfidenceThresholds(sliderVal) {
+  const base = Math.max(0.05, Math.min(0.7, Number(sliderVal) || 0.25));
+  return {
+    landmarkerDet: Math.max(0.18, Math.min(0.75, base)),
+    landmarkerPresence: Math.max(0.32, Math.min(0.8, base + 0.15)),
+    landmarkerTrack: Math.max(0.25, Math.min(0.8, base + 0.05)),
+    blazeDet: Math.max(0.48, Math.min(0.85, base + 0.25)),
+    ssdImageProposal: Math.max(0.28, Math.min(0.68, base + 0.1)),
+    ssdUnverifiedKeep: Math.max(0.48, Math.min(0.78, base + 0.25)),
+    ssdVideo: Math.max(0.45, Math.min(0.75, base + 0.22)),
+    blazeUnverifiedKeep: Math.max(0.62, Math.min(0.88, base + 0.38)),
+  };
+}
+
 // 1. Initialize MediaPipe FaceLandmarker + FaceDetector + Deep ResNet-34 + ExpressionNet
 async function initModels() {
   try {
     const filesetResolver = await FilesetResolver.forVisionTasks(WASM_ROOT_URL);
-    const minConf = parseFloat(confidenceSlider.value) || 0.15;
+    const th = getEngineConfidenceThresholds(confidenceSlider.value);
     const maxFaces = parseInt(maxFacesSelect.value, 10) || 50;
 
     async function createWithDelegate(delegate) {
@@ -170,10 +199,10 @@ async function initModels() {
         outputFaceBlendshapes: true,
         outputFacialTransformationMatrixes: true,
         runningMode: runningMode,
-        numFaces: maxFaces,
-        minFaceDetectionConfidence: minConf,
-        minFacePresenceConfidence: minConf,
-        minTrackingConfidence: minConf,
+        numFaces: Math.min(maxFaces, 60),
+        minFaceDetectionConfidence: th.landmarkerDet,
+        minFacePresenceConfidence: th.landmarkerPresence,
+        minTrackingConfidence: th.landmarkerTrack,
       });
 
       const detector = await FaceDetector.createFromOptions(filesetResolver, {
@@ -182,7 +211,7 @@ async function initModels() {
           delegate,
         },
         runningMode: runningMode,
-        minDetectionConfidence: Math.max(0.1, minConf),
+        minDetectionConfidence: th.blazeDet,
       });
 
       return { landmarker, detector };
@@ -267,6 +296,10 @@ async function loadDeepRecognitionNet() {
     } else {
       throw new Error("Neural weights unavailable");
     }
+
+    if (ssdNetReady) {
+      await rescanUploadedImageIfVisible();
+    }
   } catch (err) {
     console.warn("Deep neural nets fallback to Aligned HOG + FACS Emotion:", err);
     statusBadge.textContent = "モデル準備完了 (MediaPipe + HOG + FACS感情)";
@@ -276,22 +309,40 @@ async function loadDeepRecognitionNet() {
 
 initModels();
 
+async function rescanUploadedImageIfVisible() {
+  if (activeCameras.length === 0 && !uploadedImage.hidden && uploadedImage.naturalWidth > 0) {
+    imageDetections = await runHybridDetection(
+      uploadedImage,
+      false,
+      performance.now(),
+      null
+    );
+    currentDetections = imageDetections;
+    renderDetections(currentDetections, false);
+  }
+}
+
 // Sliders & Controls
 confidenceSlider.addEventListener("input", async () => {
   const minConf = parseFloat(confidenceSlider.value);
   confidenceVal.textContent = minConf.toFixed(2);
+  const th = getEngineConfidenceThresholds(minConf);
   if (faceLandmarker) {
     await faceLandmarker.setOptions({
-      minFaceDetectionConfidence: minConf,
-      minFacePresenceConfidence: minConf,
-      minTrackingConfidence: minConf,
+      minFaceDetectionConfidence: th.landmarkerDet,
+      minFacePresenceConfidence: th.landmarkerPresence,
+      minTrackingConfidence: th.landmarkerTrack,
     });
   }
   if (faceDetector) {
     await faceDetector.setOptions({
-      minDetectionConfidence: Math.max(0.1, minConf),
+      minDetectionConfidence: th.blazeDet,
     });
   }
+});
+
+confidenceSlider.addEventListener("change", () => {
+  rescanUploadedImageIfVisible();
 });
 
 thresholdSlider.addEventListener("input", () => {
@@ -301,8 +352,9 @@ thresholdSlider.addEventListener("input", () => {
 maxFacesSelect.addEventListener("change", async () => {
   const maxFaces = parseInt(maxFacesSelect.value, 10) || 50;
   if (faceLandmarker) {
-    await faceLandmarker.setOptions({ numFaces: maxFaces });
+    await faceLandmarker.setOptions({ numFaces: Math.min(maxFaces, 60) });
   }
+  await rescanUploadedImageIfVisible();
 });
 
 // 2. Server Persistence Helpers
@@ -435,7 +487,8 @@ function estimateFacePose(source, landmarks478, landmarks68, keypoints, bbox, sr
       yawDeg = ((nose.x - eyeMidX) / Math.max(1e-4, bw * 0.45)) * 68;
     }
   } else if (source === "ssd-profile") {
-    yawDeg = 52;
+    const pixelAspect = (bw * (srcW || 1)) / Math.max(1e-4, bh * (srcH || 1));
+    yawDeg = pixelAspect < 0.64 ? 48 : 0;
   }
 
   yawDeg = Math.max(-88, Math.min(88, yawDeg));
@@ -529,44 +582,385 @@ function getFlippedDeepCropCanvas() {
 }
 
 /**
- * Lightweight local contrast stretch + subtle unsharp mask for small/distant crowd faces (<75px)
- * so ResNet-34 gets crisp eye/brow/nose edges instead of blurry upscaled pixels.
+ * Extracts a 128x128 full-face crop with ~14% margin on all sides so raised eyebrows,
+ * forehead, and dropped/laughing jaws are never clipped for ExpressionCNN.
  */
-function enhanceSmallFaceCrop(ctx, w = 150, h = 150) {
+function extractExpressionCrop(
+  sourceElement,
+  bbox,
+  rEyeNorm,
+  lEyeNorm,
+  srcW,
+  srcH,
+  yawDeg = 0
+) {
+  const bw = Math.max(4, ((bbox?.xMax ?? 1) - (bbox?.xMin ?? 0)) * srcW);
+  const bh = Math.max(4, ((bbox?.yMax ?? 1) - (bbox?.yMin ?? 0)) * srcH);
+  const cx = (((bbox?.xMin ?? 0) + (bbox?.xMax ?? 1)) * 0.5) * srcW;
+  const cy = (((bbox?.yMin ?? 0) + (bbox?.yMax ?? 1)) * 0.5) * srcH;
+  const side = Math.max(8, Math.max(bw, bh) * 1.28);
+
+  let angle = 0;
+  if (rEyeNorm && lEyeNorm) {
+    let rx = rEyeNorm.x * srcW;
+    let ry = rEyeNorm.y * srcH;
+    let lx = lEyeNorm.x * srcW;
+    let ly = lEyeNorm.y * srcH;
+    if (rx > lx && Math.abs(ly - ry) < Math.abs(lx - rx) * 2) {
+      [rx, lx] = [lx, rx];
+      [ry, ly] = [ly, ry];
+    }
+    const dx = lx - rx;
+    const dy = ly - ry;
+    angle = Math.max(-0.48, Math.min(0.48, Math.atan2(dy, Math.max(1, dx))));
+    if (Math.abs(yawDeg || 0) > 42) {
+      angle = 0;
+    }
+  }
+
+  const scale = 128 / side;
+  exprCropCtx.save();
+  exprCropCtx.fillStyle = "#808080";
+  exprCropCtx.fillRect(0, 0, 128, 128);
+  exprCropCtx.translate(64, 64);
+  exprCropCtx.rotate(-angle);
+  exprCropCtx.scale(scale, scale);
+  exprCropCtx.drawImage(sourceElement, -cx, -cy);
+  exprCropCtx.restore();
+}
+
+function getFlippedExprCropCanvas() {
+  flipExprCtx.save();
+  flipExprCtx.clearRect(0, 0, 128, 128);
+  flipExprCtx.translate(128, 0);
+  flipExprCtx.scale(-1, 1);
+  flipExprCtx.drawImage(exprCropCanvas, 0, 0);
+  flipExprCtx.restore();
+  return flipExprCanvas;
+}
+
+/**
+ * Assesses aligned face crop quality using 2D Laplacian variance (sharpness),
+ * quantile contrast (p95 - p5), exposure clipping, and left-right illumination skew.
+ */
+function assessFaceCropQuality(imgData, poseInfo = null, facePx = 80) {
+  const w = imgData.width || 96;
+  const h = imgData.height || 96;
+  const d = imgData.data;
+  const x0 = Math.floor(w * 0.15);
+  const x1 = Math.ceil(w * 0.85);
+  const y0 = Math.floor(h * 0.15);
+  const y1 = Math.ceil(h * 0.85);
+
+  const lum = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    lum[i] = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
+  }
+
+  const hist = new Uint32Array(256);
+  let sumY = 0;
+  let clipCount = 0;
+  let leftSum = 0;
+  let leftN = 0;
+  let rightSum = 0;
+  let rightN = 0;
+  let roiCount = 0;
+  let lapSum = 0;
+  let lapSumSq = 0;
+  let lapCount = 0;
+  const halfW = w * 0.5;
+
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const idx = y * w + x;
+      const yVal = lum[idx];
+      const bin = yVal < 0 ? 0 : yVal > 255 ? 255 : Math.round(yVal);
+      hist[bin]++;
+      sumY += yVal;
+      roiCount++;
+      if (yVal < 10 || yVal > 248) clipCount++;
+      if (x < halfW) {
+        leftSum += yVal;
+        leftN++;
+      } else {
+        rightSum += yVal;
+        rightN++;
+      }
+      if (x > x0 && x < x1 - 1 && y > y0 && y < y1 - 1) {
+        const lap =
+          4 * yVal - lum[idx - 1] - lum[idx + 1] - lum[idx - w] - lum[idx + w];
+        lapSum += lap;
+        lapSumSq += lap * lap;
+        lapCount++;
+      }
+    }
+  }
+
+  const meanY = sumY / (roiCount || 1);
+  const lapMean = lapSum / (lapCount || 1);
+  const sharpness = Math.max(0, lapSumSq / (lapCount || 1) - lapMean * lapMean);
+  const clipRatio = clipCount / (roiCount || 1);
+  const lightingSkew = Math.abs(leftSum / (leftN || 1) - rightSum / (rightN || 1));
+
+  const target5 = roiCount * 0.05;
+  const target95 = roiCount * 0.95;
+  let cum = 0;
+  let p5 = 0;
+  let p95 = 255;
+  let foundP5 = false;
+  for (let b = 0; b < 256; b++) {
+    cum += hist[b];
+    if (!foundP5 && cum >= target5) {
+      p5 = b;
+      foundP5 = true;
+    }
+    if (cum >= target95) {
+      p95 = b;
+      break;
+    }
+  }
+  const contrast = Math.max(0, p95 - p5);
+
+  const sharpnessNorm = Math.min(1, sharpness / 180);
+  const exposureNorm =
+    Math.max(0, 1 - Math.abs(meanY - 128) / 96) * Math.max(0, 1 - clipRatio * 2.5);
+  const contrastNorm = Math.min(1, contrast / 120);
+  const skewNorm = Math.max(0.25, 1 - lightingSkew / 75);
+  const yawRad = (Math.abs(poseInfo?.yawDeg || 0) * Math.PI) / 180;
+  const poseNorm = Math.max(0.3, Math.cos(yawRad));
+  const sizeNorm = Math.max(0.25, Math.min(1, (facePx || 80) / 85));
+
+  const rawQuality =
+    (0.32 * sharpnessNorm +
+      0.22 * exposureNorm +
+      0.18 * contrastNorm +
+      0.14 * poseNorm +
+      0.14 * sizeNorm) *
+    (0.75 + 0.25 * skewNorm);
+
+  const quality = Math.max(0.15, Math.min(1, rawQuality));
+  const isBlurry = sharpness < 42;
+  const isPoorLighting =
+    meanY < 72 || meanY > 205 || contrast < 45 || lightingSkew > 26;
+  const isBacklit = meanY < 78 || (clipRatio > 0.15 && contrast < 65);
+
+  return {
+    quality,
+    sharpness: Math.round(sharpness),
+    meanY: Math.round(meanY),
+    contrast: Math.round(contrast),
+    lightingSkew: Math.round(lightingSkew),
+    isBlurry,
+    isPoorLighting,
+    isBacklit,
+  };
+}
+
+/**
+ * Custom photometric normalizer: Clamped Gray-World white balance +
+ * 4x4 bilinear-interpolated CLAHE on Y luminance + adaptive unsharp mask.
+ */
+function normalizeFacePhotometry(ctx, w = 150, h = 150, qualityInfo = null) {
   const img = ctx.getImageData(0, 0, w, h);
   const d = img.data;
   const n = w * h;
-  let minY = 255;
-  let maxY = 0;
 
-  for (let i = 0; i < d.length; i += 4) {
-    const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-    if (lum < minY) minY = lum;
-    if (lum > maxY) maxY = lum;
+  const x0 = Math.floor(w * 0.15);
+  const x1 = Math.ceil(w * 0.85);
+  const y0 = Math.floor(h * 0.15);
+  const y1 = Math.ceil(h * 0.85);
+  let sumR = 0;
+  let sumG = 0;
+  let sumB = 0;
+  let roiN = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const idx = (y * w + x) * 4;
+      sumR += d[idx];
+      sumG += d[idx + 1];
+      sumB += d[idx + 2];
+      roiN++;
+    }
+  }
+  const avgR = sumR / (roiN || 1);
+  const avgG = sumG / (roiN || 1);
+  const avgB = sumB / (roiN || 1);
+  const avgGray = (avgR + avgG + avgB) / 3;
+  const clampGain = (g) => Math.max(0.82, Math.min(1.22, g));
+  const gainR = clampGain(avgGray / Math.max(8, avgR));
+  const gainG = clampGain(avgGray / Math.max(8, avgG));
+  const gainB = clampGain(avgGray / Math.max(8, avgB));
+
+  const yBuf = new Float32Array(n);
+  const cbBuf = new Float32Array(n);
+  const crBuf = new Float32Array(n);
+
+  let roiYSum = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const idx = y * w + x;
+      const r = Math.min(255, d[idx * 4] * gainR);
+      const g = Math.min(255, d[idx * 4 + 1] * gainG);
+      const b = Math.min(255, d[idx * 4 + 2] * gainB);
+      roiYSum += 0.299 * r + 0.587 * g + 0.114 * b;
+    }
+  }
+  const roiMeanY = Math.max(12, Math.min(242, roiYSum / (roiN || 1)));
+  // Adaptive luminance gamma correction for under/over-exposed crops before CLAHE
+  const gamma =
+    roiMeanY < 105 || roiMeanY > 170
+      ? Math.max(0.45, Math.min(1.45, Math.log(124 / 255) / Math.log(roiMeanY / 255)))
+      : 1.0;
+  const gammaLut = new Float32Array(256);
+  for (let b = 0; b < 256; b++) {
+    gammaLut[b] = gamma === 1.0 ? b : 255 * Math.pow(b / 255, gamma);
   }
 
-  const range = maxY - minY;
-  const doStretch = range > 24 && range < 210;
-  const scale = doStretch ? 230 / range : 1;
-  const offset = doStretch ? 12 - minY * scale : 0;
+  for (let i = 0; i < n; i++) {
+    const r = Math.min(255, d[i * 4] * gainR);
+    const g = Math.min(255, d[i * 4 + 1] * gainG);
+    const b = Math.min(255, d[i * 4 + 2] * gainB);
+    const yRaw = 0.299 * r + 0.587 * g + 0.114 * b;
+    const yBin = yRaw < 0 ? 0 : yRaw > 255 ? 255 : (yRaw + 0.5) | 0;
+    yBuf[i] = gammaLut[yBin];
+    cbBuf[i] = -0.168736 * r - 0.331264 * g + 0.5 * b;
+    crBuf[i] = 0.5 * r - 0.418688 * g - 0.081312 * b;
+  }
 
-  const src = new Uint8ClampedArray(d);
-  const stride = w * 4;
-  for (let y = 1; y < h - 1; y++) {
-    for (let x = 1; x < w - 1; x++) {
-      const idx = y * stride + x * 4;
+  // 4x4 Bilinear-Interpolated CLAHE on luminance Y (flat typed-array LUTs)
+  const gridX = 4;
+  const gridY = 4;
+  const tileW = w / gridX;
+  const tileH = h / gridY;
+  const luts = new Uint8Array(gridY * gridX * 256);
+  const hist = new Uint32Array(256);
+
+  for (let ty = 0; ty < gridY; ty++) {
+    const tyStart = Math.floor(ty * tileH);
+    const tyEnd = Math.min(h, Math.ceil((ty + 1) * tileH));
+    for (let tx = 0; tx < gridX; tx++) {
+      const txStart = Math.floor(tx * tileW);
+      const txEnd = Math.min(w, Math.ceil((tx + 1) * tileW));
+      hist.fill(0);
+      let tilePixels = 0;
+      for (let y = tyStart; y < tyEnd; y++) {
+        const rowOff = y * w;
+        for (let x = txStart; x < txEnd; x++) {
+          const yv = yBuf[rowOff + x];
+          const bin = yv < 0 ? 0 : yv > 255 ? 255 : (yv + 0.5) | 0;
+          hist[bin]++;
+          tilePixels++;
+        }
+      }
+
+      const clipLimit = Math.max(2, ((tilePixels * 2.4) / 256 + 0.5) | 0);
+      let excess = 0;
+      for (let b = 0; b < 256; b++) {
+        if (hist[b] > clipLimit) {
+          excess += hist[b] - clipLimit;
+          hist[b] = clipLimit;
+        }
+      }
+      const redist = (excess / 256) | 0;
+      const rem = excess - redist * 256;
+      for (let b = 0; b < 256; b++) {
+        hist[b] += redist + (b < rem ? 1 : 0);
+      }
+
+      const lutBase = (ty * gridX + tx) * 256;
+      let cdf = 0;
+      let cdfMin = 0;
+      let foundMin = false;
+      for (let b = 0; b < 256; b++) {
+        cdf += hist[b];
+        if (!foundMin && cdf > 0) {
+          cdfMin = cdf;
+          foundMin = true;
+        }
+        const denom = tilePixels - cdfMin || 1;
+        const mapped = (((cdf - cdfMin) * 255) / denom + 0.5) | 0;
+        luts[lutBase + b] = mapped > 255 ? 255 : mapped < 0 ? 0 : mapped;
+      }
+    }
+  }
+
+  const rgbBuf = new Float32Array(n * 3);
+  for (let y = 0; y < h; y++) {
+    const gy = (y + 0.5) / tileH - 0.5;
+    let ty0 = gy | 0;
+    if (gy < 0) ty0 = 0;
+    if (ty0 >= gridY) ty0 = gridY - 1;
+    const ty1 = ty0 + 1 < gridY ? ty0 + 1 : ty0;
+    const fy = gy < 0 ? 0 : gy > gridY - 1 ? 0 : gy - ty0;
+    const fy0 = 1 - fy;
+    const rowTile0 = ty0 * gridX;
+    const rowTile1 = ty1 * gridX;
+
+    for (let x = 0; x < w; x++) {
+      const gx = (x + 0.5) / tileW - 0.5;
+      let tx0 = gx | 0;
+      if (gx < 0) tx0 = 0;
+      if (tx0 >= gridX) tx0 = gridX - 1;
+      const tx1 = tx0 + 1 < gridX ? tx0 + 1 : tx0;
+      const fx = gx < 0 ? 0 : gx > gridX - 1 ? 0 : gx - tx0;
+      const fx0 = 1 - fx;
+
+      const idx = y * w + x;
+      const yOrig = yBuf[idx];
+      const bin = yOrig < 0 ? 0 : yOrig > 255 ? 255 : (yOrig + 0.5) | 0;
+      const yClahe =
+        luts[(rowTile0 + tx0) * 256 + bin] * fy0 * fx0 +
+        luts[(rowTile0 + tx1) * 256 + bin] * fy0 * fx +
+        luts[(rowTile1 + tx0) * 256 + bin] * fy * fx0 +
+        luts[(rowTile1 + tx1) * 256 + bin] * fy * fx;
+      const yOut = yClahe * 0.78 + yOrig * 0.22;
+
+      const cb = cbBuf[idx];
+      const cr = crBuf[idx];
+      const o = idx * 3;
+      rgbBuf[o] = yOut + 1.402 * cr;
+      rgbBuf[o + 1] = yOut - 0.344136 * cb - 0.714136 * cr;
+      rgbBuf[o + 2] = yOut + 1.772 * cb;
+    }
+  }
+
+  // Adaptive unsharp mask (skip if already crisp to prevent ringing)
+  const sharpenAmt =
+    qualityInfo && qualityInfo.sharpness > 260
+      ? 0
+      : qualityInfo?.isBlurry
+        ? 0.55
+        : 0.3;
+  const stride = w * 3;
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const pIdx = (y * w + x) * 4;
+      const rIdx = (y * w + x) * 3;
+      const isInterior = x > 0 && x < w - 1 && y > 0 && y < h - 1 && sharpenAmt > 0;
       for (let c = 0; c < 3; c++) {
-        const center = src[idx + c];
-        const avgNeighbors =
-          (src[idx - 4 + c] + src[idx + 4 + c] + src[idx - stride + c] + src[idx + stride + c]) *
-          0.25;
-        const sharpened = center + (center - avgNeighbors) * 0.45;
-        const stretched = doStretch ? sharpened * scale + offset : sharpened;
-        d[idx + c] = stretched < 0 ? 0 : stretched > 255 ? 255 : stretched;
+        let val = rgbBuf[rIdx + c];
+        if (isInterior) {
+          const avgNb =
+            (rgbBuf[rIdx - 3 + c] +
+              rgbBuf[rIdx + 3 + c] +
+              rgbBuf[rIdx - stride + c] +
+              rgbBuf[rIdx + stride + c]) *
+            0.25;
+          val = val + (val - avgNb) * sharpenAmt;
+        }
+        d[pIdx + c] = val < 0 ? 0 : val > 255 ? 255 : val;
       }
     }
   }
   ctx.putImageData(img, 0, 0);
+}
+
+/**
+ * Compatibility wrapper for small/poor-lighting face crop enhancement.
+ */
+function enhanceSmallFaceCrop(ctx, w = 150, h = 150, qualityInfo = null) {
+  normalizeFacePhotometry(ctx, w, h, qualityInfo);
 }
 
 /**
@@ -576,8 +970,9 @@ function enhanceSmallFaceCrop(ctx, w = 150, h = 150) {
  * their lower face (nose tip, mouth/lips, cheeks, chin) in YCbCr + RGB space.
  * Dampens false positives on side profiles and dark textured beards/shadows.
  */
-function detectMaskFromAlignedPixels(imgData, poseInfo = null) {
+function detectMaskFromAlignedPixels(imgData, poseInfo = null, facePx = 80) {
   const absYaw = Math.abs(poseInfo?.yawDeg || 0);
+  const isSmallFace = facePx > 0 && facePx < 55;
   const data = imgData.data;
   const w = 96;
 
@@ -704,8 +1099,66 @@ function detectMaskFromAlignedPixels(imgData, poseInfo = null) {
     maskScore += 40;
   }
 
-  if (lowerUniformity && lumDiffLower > 14) {
+  if (!isSmallFace && lowerUniformity && lumDiffLower > 14) {
     maskScore += 28;
+  }
+
+  // Cue D: Horizontal mask-border ridge across upper nose/cheek (x: 24..72, y: 40..58)
+  const getYAt = (x, y) => {
+    const idx = (y * w + x) * 4;
+    return 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+  };
+  let maxHorizStrength = 0;
+  let maxHorizRatio = 0;
+  for (let y = 41; y <= 57; y++) {
+    let sumGy = 0;
+    let sumGx = 0;
+    let cnt = 0;
+    for (let x = 24; x < 72; x++) {
+      sumGy += Math.abs(getYAt(x, y + 1) - getYAt(x, y - 1));
+      sumGx += Math.abs(getYAt(x + 1, y) - getYAt(x - 1, y));
+      cnt++;
+    }
+    const meanGy = sumGy / (cnt || 1);
+    const meanGx = sumGx / (cnt || 1);
+    const ratio = meanGy / (meanGx + 1);
+    if (meanGy > maxHorizStrength) {
+      maxHorizStrength = meanGy;
+      maxHorizRatio = ratio;
+    }
+  }
+
+  // Cue E: Lip vermilion & vertical oral aperture contrast (philtrum vs mouth vs chin)
+  const philtrumBand = sampleRegionStats(34, 57, 62, 64);
+  const mouthBand = sampleRegionStats(34, 66, 62, 76);
+  const chinBand = sampleRegionStats(34, 78, 62, 86);
+  const lipRednessPeak = mouthBand.Cr - (philtrumBand.Cr + chinBand.Cr) * 0.5;
+
+  let lipGradSum = 0;
+  let lipGradCount = 0;
+  for (let y = 66; y < 76; y++) {
+    for (let x = 34; x < 62; x++) {
+      lipGradSum += Math.abs(getYAt(x, y + 1) - getYAt(x, y - 1));
+      lipGradCount++;
+    }
+  }
+  const lipLineGradY = lipGradSum / (lipGradCount || 1);
+
+  if (
+    !isSmallFace &&
+    lipRednessPeak < 1.8 &&
+    lipLineGradY < 6.5 &&
+    maxHorizRatio > 1.35 &&
+    maxHorizStrength > 10.5
+  ) {
+    maskScore += Math.min(30, 18 + (maxHorizStrength - 10.5) * 1.2);
+  } else if (lipRednessPeak > 4.2 && lipLineGradY > 9.5) {
+    maskScore -= 12;
+  }
+
+  // On distant crowd faces (<45px), upscaling blurs mouth/lip texture: dampen false positives
+  if (facePx > 0 && facePx < 45) {
+    maskScore *= 0.72;
   }
 
   // On side profiles (>=48°), background/ear/hair sit in the lower-face box: dampen & require stronger evidence
@@ -932,6 +1385,87 @@ function extractPeriocularDescriptor(imgData) {
 }
 
 /**
+ * Precomputed 256 -> 59 bin lookup table for rotation-compact Uniform Circular LBP
+ * (<= 2 circular bit transitions -> bins 0..57, non-uniform -> bin 58).
+ */
+const UNIFORM_LBP_LUT = (() => {
+  const lut = new Uint8Array(256);
+  let nextBin = 0;
+  for (let code = 0; code < 256; code++) {
+    let transitions = 0;
+    for (let b = 0; b < 8; b++) {
+      const bitA = (code >> b) & 1;
+      const bitB = (code >> ((b + 1) & 7)) & 1;
+      if (bitA !== bitB) transitions++;
+    }
+    lut[code] = transitions <= 2 ? nextBin++ : 58;
+  }
+  return lut;
+})();
+
+/**
+ * Extracts a 354-D Hellinger-transformed Uniform Circular LBP micro-texture descriptor
+ * from the mask-immune upper face (x: 12..84, y: 12..48, 3x2 grid of 24x18px cells).
+ */
+function extractUniformLbpDescriptor(imgData) {
+  const data = imgData.data;
+  const w = imgData.width || 96;
+  const h = imgData.height || 96;
+  const gray = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    gray[i] = 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
+  }
+
+  const cellsX = 3;
+  const cellsY = 2;
+  const cellW = 24;
+  const cellH = 18;
+  const nOff = [
+    -w - 1,
+    -w,
+    -w + 1,
+    1,
+    w + 1,
+    w,
+    w - 1,
+    -1,
+  ];
+  const raw = [];
+  const hist = new Float32Array(59);
+
+  for (let cy = 0; cy < cellsY; cy++) {
+    for (let cx = 0; cx < cellsX; cx++) {
+      const x0 = 12 + cx * cellW;
+      const y0 = 12 + cy * cellH;
+      hist.fill(0);
+      let count = 0;
+
+      for (let y = y0; y < y0 + cellH; y++) {
+        if (y <= 0 || y >= h - 1) continue;
+        for (let x = x0; x < x0 + cellW; x++) {
+          if (x <= 0 || x >= w - 1) continue;
+          const idx = y * w + x;
+          const center = gray[idx];
+          let code = 0;
+          for (let b = 0; b < 8; b++) {
+            if (gray[idx + nOff[b]] > center + 0.5) code |= 1 << b;
+          }
+          hist[UNIFORM_LBP_LUT[code]]++;
+          count++;
+        }
+      }
+
+      const denom = count || 1;
+      for (let k = 0; k < 59; k++) {
+        raw.push(Math.sqrt(hist[k] / denom));
+      }
+    }
+  }
+
+  return centerAppearanceChannels(raw, 59);
+}
+
+/**
  * Extracts 3D Craniofacial Bone Proportions from MediaPipe 478 landmarks (above-mask invariant ratios).
  * Multiplies normalized coordinates by srcW/srcH so proportions stay identical across 16:9, 4:3, and portrait images.
  */
@@ -1074,6 +1608,17 @@ function computePairSimilarity(faceObj, sample) {
     }
   }
 
+  // 2b) Uniform Circular RootLBP Micro-Texture (mask-immune eye+brow+bridge texture)
+  if (!eitherProfile && faceObj.lbpDescriptor && sample.lbpDescriptor) {
+    const cos = cosineSimilarity(faceObj.lbpDescriptor, sample.lbpDescriptor);
+    if (cos !== null) {
+      const lbpSim = Math.max(0, Math.min(100, ((cos - 0.12) / 0.72) * 100));
+      const w = eitherMasked ? 0.14 : 0.05;
+      weightedScore += lbpSim * w;
+      totalWeight += w;
+    }
+  }
+
   // 3) Channel-Centered Upper-Face Aligned HOG + Chromaticity
   if (faceObj.upperAppearance && sample.upperAppearance) {
     const faceUpper =
@@ -1168,6 +1713,7 @@ function buildPrototypeFromSubset(subset) {
   const deepVecs = subset.map((s) => s.deepDescriptor).filter(Boolean);
   const flipVecs = subset.map((s) => s.flippedDeepDescriptor).filter(Boolean);
   const periVecs = subset.map((s) => s.periocularDescriptor).filter(Boolean);
+  const lbpVecs = subset.map((s) => s.lbpDescriptor).filter(Boolean);
   const upperVecs = subset
     .map((s) => s._upperCentered || (s.upperAppearance ? centerAppearanceChannels(s.upperAppearance, 7) : null))
     .filter(Boolean);
@@ -1184,6 +1730,7 @@ function buildPrototypeFromSubset(subset) {
     deepDescriptor: deepVecs.length ? averageFeatureVectors(deepVecs, true) : null,
     flippedDeepDescriptor: flipVecs.length ? averageFeatureVectors(flipVecs, true) : null,
     periocularDescriptor: periVecs.length ? averageFeatureVectors(periVecs, false) : null,
+    lbpDescriptor: lbpVecs.length ? averageFeatureVectors(lbpVecs, false) : null,
     upperAppearance: upperVecs.length ? averageFeatureVectors(upperVecs, false) : null,
     _upperCentered: upperVecs.length ? averageFeatureVectors(upperVecs, false) : null,
     fullAppearance: fullVecs.length ? averageFeatureVectors(fullVecs, false) : null,
@@ -1461,13 +2008,23 @@ const EMOTION_KEYS = [
 ];
 
 const EMOTION_DEFS = {
-  happy: { key: "happy", labelJa: "喜び", labelEn: "Happy", emoji: "😊", color: "#34d399" },
-  surprised: { key: "surprised", labelJa: "驚き", labelEn: "Surprised", emoji: "😲", color: "#38bdf8" },
-  angry: { key: "angry", labelJa: "怒り", labelEn: "Angry", emoji: "😠", color: "#f87171" },
-  sad: { key: "sad", labelJa: "悲しみ", labelEn: "Sad", emoji: "😢", color: "#60a5fa" },
-  fearful: { key: "fearful", labelJa: "恐れ", labelEn: "Fearful", emoji: "😨", color: "#c084fc" },
-  disgusted: { key: "disgusted", labelJa: "嫌悪", labelEn: "Disgusted", emoji: "🤢", color: "#a3e635" },
-  neutral: { key: "neutral", labelJa: "平常", labelEn: "Neutral", emoji: "😐", color: "#cbd5e1" },
+  happy: { key: "happy", labelJa: "喜び", labelEn: "Happy", color: "#34d399" },
+  surprised: { key: "surprised", labelJa: "驚き", labelEn: "Surprised", color: "#38bdf8" },
+  angry: { key: "angry", labelJa: "怒り", labelEn: "Angry", color: "#f87171" },
+  sad: { key: "sad", labelJa: "悲しみ", labelEn: "Sad", color: "#60a5fa" },
+  fearful: { key: "fearful", labelJa: "恐れ", labelEn: "Fearful", color: "#c084fc" },
+  disgusted: { key: "disgusted", labelJa: "嫌悪", labelEn: "Disgusted", color: "#a3e635" },
+  neutral: { key: "neutral", labelJa: "平常", labelEn: "Neutral", color: "#cbd5e1" },
+};
+
+const CNN_CALIBRATION_WEIGHTS = {
+  happy: 0.95,
+  surprised: 1.15,
+  angry: 1.0,
+  sad: 1.2,
+  fearful: 1.25,
+  disgusted: 1.35,
+  neutral: 0.78,
 };
 
 function rampScore(val, floor, span) {
@@ -1494,8 +2051,11 @@ function normalizeEmotionMap(rawScores, sharpenPower = 1.0) {
  * Classifies 7 universal facial emotions from MediaPipe's 52 ARKit Blendshapes (FACS).
  * When `isMasked` is true, relies solely on periocular upper-face cues (brows, cheeks, eyes).
  */
-function computeFacsEmotionScores(blendshapes, isMasked) {
+function computeFacsEmotionScores(blendshapes, isMasked, facePx = 100) {
   if (!blendshapes || blendshapes.length === 0) return null;
+
+  const floorScale = facePx > 0 && facePx < 65 ? Math.max(0.72, facePx / 65) : 1.0;
+  const r = (val, floor, span) => rampScore(val, floor * floorScale, span);
 
   const bsMap = Object.create(null);
   for (let i = 0; i < blendshapes.length; i++) {
@@ -1527,76 +2087,90 @@ function computeFacsEmotionScores(blendshapes, isMasked) {
 
   if (!isMasked) {
     raw.happy =
-      (rampScore(smile, 0.14, 0.46) * 0.78 +
-        rampScore(cheekSquint, 0.12, 0.45) * 0.22 +
-        rampScore(dimple, 0.15, 0.45) * 0.08) *
-      (1 - rampScore(frown, 0.2, 0.25) * 0.6);
+      (r(smile, 0.14, 0.42) * 0.72 +
+        r(cheekSquint, 0.12, 0.42) * 0.2 +
+        r(dimple, 0.12, 0.4) * 0.08) *
+      (1 - r(frown, 0.15, 0.22) * 0.65) *
+      (1 - r(browDown, 0.22, 0.28) * 0.35);
 
+    const browUpAvg = (browInnerUp + browOuterUp) * 0.5;
     raw.surprised =
-      (rampScore(browInnerUp * 0.5 + browOuterUp * 0.5, 0.16, 0.44) * 0.45 +
-        rampScore(eyeWide, 0.08, 0.34) * 0.3 +
-        rampScore(Math.max(jawOpen, mouthFunnel * 0.85), 0.15, 0.42) * 0.4) *
-      (1 - rampScore(smile, 0.35, 0.35) * 0.65) *
-      (1 - rampScore(browDown, 0.22, 0.3) * 0.75);
+      (r(browUpAvg, 0.1, 0.34) * 0.38 +
+        r(eyeWide, 0.06, 0.26) * 0.32 +
+        r(Math.max(jawOpen, mouthFunnel * 0.9), 0.1, 0.34) * 0.35) *
+      (1 - r(smile, 0.35, 0.35) * 0.6) *
+      (1 - r(browDown, 0.18, 0.26) * 0.8) *
+      (1 - r(mouthStretch, 0.14, 0.22) * 0.55);
 
     raw.angry =
-      (rampScore(browDown, 0.15, 0.4) * 0.62 +
-        rampScore(effectiveSquint, 0.28, 0.4) * 0.18 +
-        rampScore(Math.max(mouthPress, mouthShrugLower * 0.7, noseSneer * 1.4), 0.12, 0.36) * 0.28) *
-      (1 - rampScore(smile, 0.18, 0.28) * 0.85) *
-      (1 - rampScore(browInnerUp, 0.24, 0.32) * 0.65);
+      (r(browDown, 0.14, 0.38) * 0.6 +
+        r(effectiveSquint, 0.22, 0.38) * 0.18 +
+        r(Math.max(mouthPress, mouthShrugLower * 0.75), 0.1, 0.32) * 0.26) *
+      (1 - r(smile, 0.18, 0.26) * 0.85) *
+      (1 - r(browInnerUp, 0.22, 0.28) * 0.65) *
+      (1 - r(noseSneer, 0.1, 0.18) * 0.7);
 
+    const obliqueBrow = Math.max(0, browInnerUp - browOuterUp * 0.45);
     raw.sad =
-      (rampScore(frown, 0.07, 0.26) * 0.48 +
-        rampScore(browInnerUp, 0.15, 0.42) * 0.34 +
-        rampScore(mouthShrugLower, 0.2, 0.4) * 0.26) *
-      (1 - rampScore(smile, 0.15, 0.25) * 0.9) *
-      (1 - rampScore(jawOpen, 0.18, 0.25) * 0.8) *
-      (1 - rampScore(eyeWide, 0.12, 0.24) * 0.7);
+      (r(frown, 0.03, 0.16) * 0.48 +
+        r(Math.max(browInnerUp, obliqueBrow * 1.15), 0.08, 0.28) * 0.36 +
+        r(mouthShrugLower, 0.08, 0.26) * 0.26) *
+      (1 - r(smile, 0.18, 0.25) * 0.85) *
+      (1 - r(jawOpen, 0.2, 0.25) * 0.75) *
+      (1 - r(eyeWide, 0.12, 0.22) * 0.75) *
+      (1 - r(noseSneer, 0.1, 0.18) * 0.55);
 
     raw.disgusted =
-      (rampScore(noseSneer, 0.04, 0.2) * 0.42 +
-        rampScore(mouthUpperUp, 0.09, 0.3) * 0.38 +
-        rampScore(mouthShrugUpper, 0.13, 0.34) * 0.22 +
-        rampScore(browDown, 0.15, 0.38) * 0.15) *
-      (1 - rampScore(smile, 0.18, 0.28) * 0.85) *
-      (1 - rampScore(jawOpen, 0.35, 0.3) * 0.5);
+      (r(noseSneer, 0.025, 0.13) * 0.46 +
+        r(mouthUpperUp, 0.05, 0.22) * 0.34 +
+        r(mouthShrugUpper, 0.07, 0.24) * 0.24 +
+        r(browDown, 0.14, 0.35) * 0.12) *
+      (1 - r(smile, 0.32, 0.28) * 0.75) *
+      (1 - r(jawOpen, 0.38, 0.3) * 0.45);
 
     raw.fearful =
-      (rampScore(eyeWide, 0.08, 0.3) * 0.36 +
-        rampScore(browInnerUp, 0.18, 0.4) * 0.32 +
-        rampScore(mouthStretch, 0.09, 0.3) * 0.36 +
-        rampScore(jawOpen, 0.1, 0.34) * 0.16) *
-      (1 - rampScore(smile, 0.2, 0.25) * 0.85) *
-      (1 - rampScore(browOuterUp, 0.35, 0.35) * 0.35);
+      (r(eyeWide, 0.05, 0.24) * 0.34 +
+        r(browInnerUp, 0.1, 0.3) * 0.26 +
+        r(mouthStretch, 0.05, 0.2) * 0.44 +
+        r(jawOpen, 0.08, 0.28) * 0.08) *
+      (1 - r(smile, 0.3, 0.26) * 0.8) *
+      (1 - r(Math.max(0, browOuterUp - mouthStretch * 1.2), 0.18, 0.24) * 0.58);
   } else {
     raw.happy =
-      (rampScore(cheekSquint, 0.13, 0.34) * 0.66 +
-        rampScore(effectiveSquint, 0.28, 0.36) * 0.34) *
-      (1 - rampScore(browDown, 0.18, 0.28) * 0.85);
+      (r(cheekSquint, 0.12, 0.32) * 0.66 +
+        r(effectiveSquint, 0.24, 0.34) * 0.34) *
+      (1 - r(browDown, 0.18, 0.26) * 0.85) *
+      (1 - r(noseSneer, 0.06, 0.14) * 0.6);
 
     raw.surprised =
-      (rampScore(browOuterUp, 0.16, 0.4) * 0.44 +
-        rampScore(eyeWide, 0.08, 0.3) * 0.36 +
-        rampScore(browInnerUp, 0.16, 0.4) * 0.25) *
-      (1 - rampScore(browDown, 0.2, 0.28) * 0.8);
+      (r(browOuterUp, 0.12, 0.34) * 0.46 +
+        r(eyeWide, 0.06, 0.26) * 0.36 +
+        r(browInnerUp, 0.12, 0.34) * 0.24) *
+      (1 - r(browDown, 0.18, 0.26) * 0.8);
 
     raw.angry =
-      (rampScore(browDown, 0.15, 0.36) * 0.78 +
-        rampScore(effectiveSquint, 0.28, 0.38) * 0.22) *
-      (1 - rampScore(browInnerUp, 0.2, 0.28) * 0.75);
+      (r(browDown, 0.14, 0.34) * 0.78 +
+        r(effectiveSquint, 0.24, 0.36) * 0.22) *
+      (1 - r(browInnerUp, 0.18, 0.26) * 0.75) *
+      (1 - r(noseSneer, 0.08, 0.16) * 0.75);
 
+    const maskedOblique = Math.max(0, browInnerUp - browOuterUp * 0.5);
     raw.sad =
-      rampScore(Math.max(0, browInnerUp - browOuterUp * 0.55), 0.15, 0.36) *
-      0.88 *
-      (1 - rampScore(eyeWide, 0.1, 0.22) * 0.8);
+      (r(maskedOblique, 0.08, 0.26) * 0.68 +
+        r(browInnerUp, 0.12, 0.32) * 0.28) *
+      (1 - r(eyeWide, 0.12, 0.22) * 0.8) *
+      (1 - r(browDown, 0.22, 0.28) * 0.55);
 
     raw.fearful =
-      (rampScore(eyeWide, 0.1, 0.28) * 0.55 +
-        rampScore(browInnerUp, 0.2, 0.36) * 0.45) *
-      (1 - rampScore(browOuterUp, 0.3, 0.32) * 0.5);
+      (r(eyeWide, 0.06, 0.24) * 0.56 +
+        r(browInnerUp, 0.12, 0.3) * 0.44) *
+      (1 - r(browOuterUp, 0.15, 0.22) * 0.65) *
+      (1 - r(browDown, 0.24, 0.28) * 0.55);
 
-    raw.disgusted = 0.01;
+    raw.disgusted =
+      (r(noseSneer, 0.025, 0.13) * 0.74 +
+        (noseSneer > 0.03 ? r(browDown, 0.1, 0.28) * 0.26 : 0)) *
+      (1 - r(eyeWide, 0.18, 0.24) * 0.5);
   }
 
   const maxExpr = Math.max(
@@ -1608,52 +2182,355 @@ function computeFacsEmotionScores(blendshapes, isMasked) {
     raw.fearful
   );
   raw.neutral =
-    maxExpr < 0.18
-      ? 0.85 - maxExpr * 1.5
-      : Math.max(0.02, 0.45 * (1 - (maxExpr - 0.18) / 0.35));
+    maxExpr < 0.12
+      ? 0.72 - maxExpr * 2.2
+      : Math.max(0.02, 0.42 * Math.exp(-(maxExpr - 0.12) * 7.5));
 
-  return normalizeEmotionMap(raw, 1.5);
+  return normalizeEmotionMap(raw, 1.35);
+}
+
+/** Calibrate raw CNN scores to counteract FER2013 bias toward neutral/happy/angry. */
+function calibrateCnnEmotionScores(cnnScores) {
+  if (!cnnScores) return null;
+  const calibrated = {};
+  for (const k of EMOTION_KEYS) {
+    calibrated[k] = (cnnScores[k] || 0) * (CNN_CALIBRATION_WEIGHTS[k] || 1.0);
+  }
+  return normalizeEmotionMap(calibrated, 1.0);
+}
+
+const DEFAULT_GEOM_BASELINE = {
+  ear: 0.27,
+  mar: 0.06,
+  mwr: 0.52,
+  mcc: 0.0,
+  browInnerH: 0.25,
+  browOuterH: 0.24,
+  browGap: 0.27,
+  browOblique: 0.01,
+  noseLipGap: 0.54,
+  upperLipLift: 0.16,
+};
+
+/**
+ * Extracts roll-invariant, aspect-ratio-corrected 3D geometric Action Units from 478 landmarks.
+ */
+function extractGeometricActionUnits(landmarks, srcW = 1, srcH = 1) {
+  if (!landmarks || landmarks.length < 468) return null;
+  const w = srcW || 1;
+  const h = srcH || 1;
+
+  const dist = (i, j) =>
+    Math.hypot(
+      (landmarks[i].x - landmarks[j].x) * w,
+      (landmarks[i].y - landmarks[j].y) * h,
+      ((landmarks[i].z || 0) - (landmarks[j].z || 0)) * w * 0.5
+    );
+
+  const iod = dist(33, 263);
+  if (iod < 1e-4) return null;
+
+  // Compute eye-line downward unit vector in pixel space for roll-invariant signed offsets
+  let ax = landmarks[33].x * w;
+  let ay = landmarks[33].y * h;
+  let bx = landmarks[263].x * w;
+  let by = landmarks[263].y * h;
+  if (ax > bx) {
+    [ax, bx] = [bx, ax];
+    [ay, by] = [by, ay];
+  }
+  const eyeLen = Math.hypot(bx - ax, by - ay) || 1;
+  const downX = -(by - ay) / eyeLen;
+  const downY = (bx - ax) / eyeLen;
+  const signedDown = (px1, py1, px2, py2) =>
+    ((px1 - px2) * w * downX + (py1 - py2) * h * downY) / iod;
+
+  const ear =
+    (dist(159, 145) / Math.max(1e-4, dist(33, 133)) +
+      dist(386, 374) / Math.max(1e-4, dist(263, 362))) *
+    0.5;
+  const mar = dist(13, 14) / Math.max(1e-4, dist(61, 291));
+  const mwr = dist(61, 291) / iod;
+
+  const mouthCenterX = (landmarks[13].x + landmarks[14].x) * 0.5;
+  const mouthCenterY = (landmarks[13].y + landmarks[14].y) * 0.5;
+  const cornerAvgX = (landmarks[61].x + landmarks[291].x) * 0.5;
+  const cornerAvgY = (landmarks[61].y + landmarks[291].y) * 0.5;
+  // Positive = corners pulled upward (AU12 smile), Negative = corners drooped downward (AU15 frown)
+  const mcc = signedDown(mouthCenterX, mouthCenterY, cornerAvgX, cornerAvgY);
+
+  const rEyeMidX = (landmarks[159].x + landmarks[145].x) * 0.5;
+  const rEyeMidY = (landmarks[159].y + landmarks[145].y) * 0.5;
+  const lEyeMidX = (landmarks[386].x + landmarks[374].x) * 0.5;
+  const lEyeMidY = (landmarks[386].y + landmarks[374].y) * 0.5;
+  const eyeMidX = (rEyeMidX + lEyeMidX) * 0.5;
+  const eyeMidY = (rEyeMidY + lEyeMidY) * 0.5;
+
+  const browInnerH =
+    (signedDown(rEyeMidX, rEyeMidY, landmarks[107].x, landmarks[107].y) +
+      signedDown(lEyeMidX, lEyeMidY, landmarks[336].x, landmarks[336].y)) *
+    0.5;
+  const browOuterH =
+    (signedDown(rEyeMidX, rEyeMidY, landmarks[70].x, landmarks[70].y) +
+      signedDown(lEyeMidX, lEyeMidY, landmarks[300].x, landmarks[300].y)) *
+    0.5;
+  const browGap = dist(107, 336) / iod;
+  const browOblique = browInnerH - browOuterH;
+
+  const noseLipGap = signedDown(landmarks[0].x, landmarks[0].y, eyeMidX, eyeMidY);
+  const upperLipLift = signedDown(landmarks[0].x, landmarks[0].y, landmarks[1].x, landmarks[1].y);
+
+  return {
+    ear,
+    mar,
+    mwr,
+    mcc,
+    browInnerH,
+    browOuterH,
+    browGap,
+    browOblique,
+    noseLipGap,
+    upperLipLift,
+  };
 }
 
 /**
- * Fuses FACS Blendshape probabilities with Deep CNN ExpressionNet scores and applies EMA smoothing.
+ * Online neutral-frame geometric baseline calibration per video track.
+ * Cancels individual resting anatomy (hooded eyes, downturned resting mouth, brow height).
  */
-function fuseAndBuildEmotion(facsScores, cnnScores, prevSmoothed, isMasked, isVideo) {
-  if (!facsScores && (!cnnScores || isMasked)) {
+function updateTrackGeometricBaseline(track, geomAU, facsScores) {
+  if (!track || !geomAU) return;
+  const neutralScore = facsScores?.neutral ?? 0.5;
+  const notBlinking = geomAU.ear > 0.17;
+  track.geomSeenCount = (track.geomSeenCount || 0) + 1;
+
+  if (!track.baselineGeom) {
+    if ((neutralScore >= 0.45 && notBlinking) || track.geomSeenCount >= 3) {
+      track.baselineGeom = { ...geomAU };
+      track.baselineCount = 1;
+    }
+    return;
+  }
+
+  if (neutralScore >= 0.55 && notBlinking) {
+    const alpha = 0.04;
+    for (const key of Object.keys(geomAU)) {
+      track.baselineGeom[key] =
+        track.baselineGeom[key] * (1 - alpha) + geomAU[key] * alpha;
+    }
+    track.baselineCount = (track.baselineCount || 1) + 1;
+  }
+}
+
+/**
+ * Classifies 7 universal emotions purely from baseline-relative 3D geometric Action Units.
+ */
+function computeGeometricEmotionScores(geomAU, baselineGeom, isMasked) {
+  if (!geomAU) return null;
+  const b = baselineGeom || DEFAULT_GEOM_BASELINE;
+
+  const dEar = geomAU.ear - b.ear;
+  const dMar = geomAU.mar - b.mar;
+  const dMwr = geomAU.mwr - b.mwr;
+  const dMcc = geomAU.mcc - b.mcc;
+  const dBrowInner = geomAU.browInnerH - b.browInnerH;
+  const dBrowOuter = geomAU.browOuterH - b.browOuterH;
+  const dBrowGap = geomAU.browGap - b.browGap;
+  const dBrowOblique = geomAU.browOblique - b.browOblique;
+  const dNoseLipGap = geomAU.noseLipGap - b.noseLipGap;
+  const dUpperLipLift = geomAU.upperLipLift - b.upperLipLift;
+
+  const raw = {};
+  if (!isMasked) {
+    raw.happy =
+      (rampScore(dMcc, 0.018, 0.075) * 0.62 +
+        rampScore(dMwr, 0.025, 0.085) * 0.28 +
+        rampScore(-dEar, 0.012, 0.06) * 0.14) *
+      (1 - rampScore(-dMcc, 0.015, 0.04) * 0.7);
+
+    raw.surprised =
+      (rampScore((dBrowInner + dBrowOuter) * 0.5, 0.02, 0.075) * 0.38 +
+        rampScore(dEar, 0.02, 0.075) * 0.34 +
+        rampScore(dMar, 0.08, 0.28) * 0.34) *
+      (1 - rampScore(-dBrowInner, 0.02, 0.05) * 0.8) *
+      (1 - rampScore(Math.max(0, dMwr - dMar * 0.35), 0.045, 0.07) * 0.55);
+
+    raw.angry =
+      (rampScore(-dBrowInner, 0.015, 0.06) * 0.44 +
+        rampScore(-dBrowGap, 0.01, 0.045) * 0.32 +
+        rampScore(-dEar, 0.015, 0.07) * 0.24) *
+      (1 - rampScore(dMcc, 0.03, 0.05) * 0.8) *
+      (1 - rampScore(-dNoseLipGap, 0.035, 0.05) * 0.55) *
+      (1 - rampScore(dMar, 0.25, 0.25) * 0.5);
+
+    raw.sad =
+      (rampScore(-dMcc, 0.014, 0.055) * 0.5 +
+        rampScore(dBrowOblique, 0.012, 0.05) * 0.3 +
+        rampScore(dBrowInner, 0.015, 0.06) * 0.25) *
+      (1 - rampScore(dMcc, 0.02, 0.04) * 0.85) *
+      (1 - rampScore(dEar, 0.03, 0.06) * 0.65) *
+      (1 - rampScore(dMar, 0.16, 0.18) * 0.7);
+
+    raw.disgusted =
+      (rampScore(-dNoseLipGap, 0.015, 0.06) * 0.44 +
+        rampScore(-dUpperLipLift, 0.01, 0.045) * 0.36 +
+        rampScore(-dBrowGap, 0.01, 0.045) * 0.15 +
+        rampScore(-dBrowInner, 0.015, 0.06) * 0.15) *
+      (1 - rampScore(dMcc, 0.04, 0.06) * 0.7);
+
+    raw.fearful =
+      (rampScore(dEar, 0.02, 0.075) * 0.34 +
+        rampScore(dMwr, 0.03, 0.085) * 0.38 +
+        rampScore(dBrowInner, 0.015, 0.06) * 0.24 +
+        rampScore(dMar, 0.05, 0.22) * 0.12) *
+      (1 - rampScore(dMcc, 0.035, 0.05) * 0.8) *
+      (1 - rampScore(Math.max(0, dBrowOuter - dMwr * 0.6), 0.03, 0.06) * 0.6);
+  } else {
+    const openEyeSquint = geomAU.ear > 0.13 ? rampScore(-dEar, 0.015, 0.065) : 0;
+    raw.happy =
+      openEyeSquint *
+      (1 - rampScore(-dBrowInner, 0.02, 0.05) * 0.85) *
+      (1 - rampScore(-dBrowGap, 0.015, 0.04) * 0.7);
+
+    raw.surprised =
+      (rampScore(dBrowOuter, 0.02, 0.075) * 0.46 +
+        rampScore(dEar, 0.02, 0.075) * 0.36 +
+        rampScore(dBrowInner, 0.02, 0.075) * 0.24) *
+      (1 - rampScore(-dBrowInner, 0.02, 0.05) * 0.8);
+
+    raw.angry =
+      (rampScore(-dBrowInner, 0.015, 0.06) * 0.56 +
+        rampScore(-dBrowGap, 0.01, 0.045) * 0.34 +
+        rampScore(-dEar, 0.015, 0.07) * 0.18) *
+      (1 - rampScore(dBrowInner, 0.02, 0.05) * 0.8);
+
+    raw.sad =
+      (rampScore(dBrowOblique, 0.015, 0.055) * 0.68 +
+        rampScore(dBrowInner, 0.02, 0.06) * 0.32) *
+      (1 - rampScore(dEar, 0.03, 0.06) * 0.75) *
+      (1 - rampScore(-dBrowInner, 0.02, 0.05) * 0.6);
+
+    raw.fearful =
+      (rampScore(dEar, 0.02, 0.075) * 0.55 +
+        rampScore(dBrowInner, 0.018, 0.06) * 0.45) *
+      (1 - rampScore(dBrowOuter, 0.035, 0.06) * 0.65) *
+      (1 - rampScore(-dBrowInner, 0.02, 0.05) * 0.6);
+
+    raw.disgusted =
+      rampScore(-dBrowGap, 0.015, 0.045) * rampScore(-dEar, 0.015, 0.06) * 0.65;
+  }
+
+  const maxExpr = Math.max(
+    raw.happy,
+    raw.surprised,
+    raw.angry,
+    raw.sad,
+    raw.disgusted,
+    raw.fearful
+  );
+  raw.neutral =
+    maxExpr < 0.12
+      ? 0.72 - maxExpr * 2.2
+      : Math.max(0.02, 0.42 * Math.exp(-(maxExpr - 0.12) * 7.5));
+
+  return normalizeEmotionMap(raw, 1.3);
+}
+
+/**
+ * Fuses FACS Blendshapes + 3D Geometric Action Units + Calibrated Deep CNN scores and applies EMA.
+ */
+function fuseAndBuildEmotion(
+  facsScores,
+  cnnScores,
+  prevSmoothed,
+  isMasked,
+  isVideo,
+  geomScores = null,
+  facePx = 100
+) {
+  if (!facsScores && !geomScores && !cnnScores) {
     return {
       key: "unknown",
-      labelJa: "マスク遮蔽",
-      labelEn: "Masked",
-      emoji: "😷",
+      labelJa: isMasked ? "マスク遮蔽" : "解析中...",
+      labelEn: isMasked ? "Masked" : "Analyzing",
       color: "#94a3b8",
       confidence: 0,
-      modeLabel: "遮蔽 (ランドマーク外)",
+      modeLabel: isMasked ? "遮蔽 (ランドマーク外)" : "感情解析待機中",
       breakdown: [],
       smoothedRaw: null,
     };
   }
 
+  const calibratedCnn = calibrateCnnEmotionScores(cnnScores);
+  const sizeTrust = facePx > 0 ? Math.max(0, Math.min(1, (facePx - 32) / 78)) : 0.7;
   const combined = {};
   let modeLabel = "52点FACS";
 
-  if (!isMasked && facsScores && cnnScores) {
-    modeLabel = "52点FACS + 深層CNN";
+  if (!isMasked && facsScores && geomScores && calibratedCnn) {
+    modeLabel = "52点FACS + 幾何AU + 補正CNN";
+    const wFacs = 0.22 + 0.26 * sizeTrust;
+    const wGeom = 0.1 + 0.14 * sizeTrust;
+    const wCnn = 0.68 - 0.4 * sizeTrust;
     for (const k of EMOTION_KEYS) {
-      combined[k] = 0.55 * facsScores[k] + 0.45 * (cnnScores[k] || 0);
+      combined[k] =
+        wFacs * facsScores[k] +
+        wGeom * (geomScores[k] || 0) +
+        wCnn * (calibratedCnn[k] || 0);
     }
-  } else if (!isMasked && cnnScores) {
-    modeLabel = "深層CNN";
+  } else if (!isMasked && facsScores && geomScores) {
+    modeLabel = "52点FACS + 幾何AU";
     for (const k of EMOTION_KEYS) {
-      combined[k] = cnnScores[k] || 0;
+      combined[k] = 0.62 * facsScores[k] + 0.38 * (geomScores[k] || 0);
+    }
+  } else if (!isMasked && facsScores && calibratedCnn) {
+    modeLabel = "52点FACS + 補正CNN";
+    const wFacs = 0.3 + 0.42 * sizeTrust;
+    const wCnn = 1 - wFacs;
+    for (const k of EMOTION_KEYS) {
+      combined[k] = wFacs * facsScores[k] + wCnn * (calibratedCnn[k] || 0);
+    }
+  } else if (!facsScores && !geomScores && calibratedCnn) {
+    modeLabel = isMasked ? "補正CNN (マスク推定)" : "補正CNN";
+    for (const k of EMOTION_KEYS) {
+      combined[k] = calibratedCnn[k] || 0;
+    }
+  } else if (isMasked && facsScores && geomScores) {
+    modeLabel = "目元FACS + 幾何AU (マスク対応)";
+    for (const k of EMOTION_KEYS) {
+      combined[k] = 0.6 * facsScores[k] + 0.4 * (geomScores[k] || 0);
     }
   } else if (isMasked) {
     modeLabel = "目元FACS (マスク対応)";
     for (const k of EMOTION_KEYS) {
-      combined[k] = facsScores[k] || 0;
+      combined[k] = (facsScores ? facsScores[k] : geomScores?.[k]) || 0;
     }
   } else {
     for (const k of EMOTION_KEYS) {
-      combined[k] = facsScores[k] || 0;
+      combined[k] = (facsScores ? facsScores[k] : geomScores?.[k]) || 0;
+    }
+  }
+
+  // Small-face non-neutral consensus guard: prevent damped neutral landmarks from drowning out clear back-row expressions
+  if (
+    !isMasked &&
+    calibratedCnn &&
+    facePx > 0 &&
+    facePx < 70 &&
+    facsScores &&
+    facsScores.neutral >= 0.75
+  ) {
+    const topCnnNonNeutral = Math.max(
+      calibratedCnn.happy || 0,
+      calibratedCnn.surprised || 0,
+      calibratedCnn.angry || 0,
+      calibratedCnn.sad || 0,
+      calibratedCnn.fearful || 0,
+      calibratedCnn.disgusted || 0
+    );
+    if (topCnnNonNeutral >= 0.72) {
+      for (const k of EMOTION_KEYS) {
+        combined[k] = 0.78 * (calibratedCnn[k] || 0) + 0.22 * (combined[k] || 0);
+      }
     }
   }
 
@@ -1740,6 +2617,10 @@ function isDuplicateFace(bboxA, rEyeA, lEyeA, bboxB, rEyeB, lEyeB) {
   const wB = Math.max(1e-5, bboxB.xMax - bboxB.xMin);
   const hB = Math.max(1e-5, bboxB.yMax - bboxB.yMin);
 
+  const areaA = wA * hA;
+  const areaB = wB * hB;
+  const areaRatio = Math.max(areaA, areaB) / Math.max(1e-8, Math.min(areaA, areaB));
+
   const ix0 = Math.max(bboxA.xMin, bboxB.xMin);
   const iy0 = Math.max(bboxA.yMin, bboxB.yMin);
   const ix1 = Math.min(bboxA.xMax, bboxB.xMax);
@@ -1747,12 +2628,10 @@ function isDuplicateFace(bboxA, rEyeA, lEyeA, bboxB, rEyeB, lEyeB) {
 
   if (ix1 > ix0 && iy1 > iy0) {
     const interArea = (ix1 - ix0) * (iy1 - iy0);
-    const areaA = wA * hA;
-    const areaB = wB * hB;
     const union = areaA + areaB - interArea;
     const iou = union > 0 ? interArea / union : 0;
     const ioMin = interArea / Math.min(areaA, areaB);
-    if (iou > 0.35 || ioMin > 0.58) return true;
+    if (iou > 0.35 || ioMin > 0.82 || (ioMin > 0.62 && areaRatio < 3.5)) return true;
   }
 
   const cxA = (bboxA.xMin + bboxA.xMax) / 2;
@@ -1760,7 +2639,7 @@ function isDuplicateFace(bboxA, rEyeA, lEyeA, bboxB, rEyeB, lEyeB) {
   const cxB = (bboxB.xMin + bboxB.xMax) / 2;
   const cyB = (bboxB.yMin + bboxB.yMax) / 2;
   const minSide = Math.min(Math.min(wA, hA), Math.min(wB, hB));
-  if (Math.hypot(cxA - cxB, cyA - cyB) < minSide * 0.45) {
+  if (areaRatio < 3.5 && Math.hypot(cxA - cxB, cyA - cyB) < minSide * 0.42) {
     return true;
   }
 
@@ -1799,7 +2678,41 @@ function mergeMeshCandidates(candidates, incomingList, maxFaces) {
   }
 }
 
-function collectMeshCandidatesFromResult(lmResults) {
+function isValidFaceGeometry(bbox, rEye, lEye, srcW = 0, srcH = 0, source = "mesh-478") {
+  const bw = (bbox?.xMax ?? 0) - (bbox?.xMin ?? 0);
+  const bh = (bbox?.yMax ?? 0) - (bbox?.yMin ?? 0);
+  if (bw <= 0 || bh <= 0) return false;
+
+  const w = srcW || 0;
+  const h = srcH || 0;
+  if (w > 1 && h > 1) {
+    const bwPx = bw * w;
+    const bhPx = bh * h;
+    if (bwPx < 12 || bhPx < 12) return false;
+    if (bwPx > w * 0.96 && bhPx > h * 0.96) return false;
+    const pxAspect = bwPx / Math.max(1e-4, bhPx);
+    if (pxAspect < 0.45 || pxAspect > 1.65) return false;
+  } else if (bw > 0.96 && bh > 0.96) {
+    return false;
+  }
+
+  if (rEye && lEye) {
+    const minX = bbox.xMin - 0.05 * bw;
+    const maxX = bbox.xMax + 0.05 * bw;
+    const minY = bbox.yMin + 0.04 * bh;
+    const maxY = bbox.yMin + 0.72 * bh;
+    if (rEye.x < minX || rEye.x > maxX || lEye.x < minX || lEye.x > maxX) return false;
+    if (rEye.y < minY || rEye.y > maxY || lEye.y < minY || lEye.y > maxY) return false;
+    if (source === "blazeface") {
+      if (Math.abs(lEye.x - rEye.x) < 0.14 * bw) return false;
+      if (Math.abs(lEye.y - rEye.y) > 0.45 * bh) return false;
+    }
+  }
+
+  return true;
+}
+
+function collectMeshCandidatesFromResult(lmResults, srcW = 0, srcH = 0) {
   const meshFaces = lmResults?.faceLandmarks || [];
   const out = [];
   for (let i = 0; i < meshFaces.length; i++) {
@@ -1807,10 +2720,12 @@ function collectMeshCandidatesFromResult(lmResults) {
     if (!lm || lm.length < 387) continue;
     const eyes = getMeshEyeCenters(lm);
     if (!eyes) continue;
+    const bbox = computeLandmarkBbox(lm);
+    if (!isValidFaceGeometry(bbox, eyes.rEye, eyes.lEye, srcW, srcH, "mesh-478")) continue;
     out.push({
       landmarks: lm,
       blendshapes: lmResults.faceBlendshapes?.[i]?.categories || [],
-      bbox: computeLandmarkBbox(lm),
+      bbox,
       rEye: eyes.rEye,
       lEye: eyes.lEye,
     });
@@ -1818,13 +2733,91 @@ function collectMeshCandidatesFromResult(lmResults) {
   return out;
 }
 
-function detectOnTile(sourceElement, width, height, tile) {
+function collectBlazeCandidatesFromResult(detRes, srcW, srcH, tile = null) {
+  const detections = detRes?.detections || [];
+  if (!detections.length || !srcW || !srcH) return [];
+
+  const frameMap = tile
+    ? {
+        x: tile.sx / tile.fullW,
+        y: tile.sy / tile.fullH,
+        w: tile.sw / tile.fullW,
+        h: tile.sh / tile.fullH,
+      }
+    : { x: 0, y: 0, w: 1, h: 1 };
+  const fullW = tile ? tile.fullW : srcW;
+  const fullH = tile ? tile.fullH : srcH;
+  const checkSeam = Boolean(tile && (tile.cols > 1 || tile.rows > 1));
+
+  const out = [];
+  for (let i = 0; i < detections.length; i++) {
+    const det = detections[i];
+    const bb = det.boundingBox;
+    const kps = det.keypoints;
+    if (!bb || !kps || kps.length < 2) continue;
+
+    const tBox = {
+      xMin: bb.originX / srcW,
+      yMin: bb.originY / srcH,
+      xMax: (bb.originX + bb.width) / srcW,
+      yMax: (bb.originY + bb.height) / srcH,
+    };
+
+    if (checkSeam) {
+      const clippedAtInteriorSeam =
+        (tile.c > 0 && tBox.xMin < 0.008) ||
+        (tile.c < tile.cols - 1 && tBox.xMax > 0.992) ||
+        (tile.r > 0 && tBox.yMin < 0.008) ||
+        (tile.r < tile.rows - 1 && tBox.yMax > 0.992);
+      if (clippedAtInteriorSeam) continue;
+    }
+
+    const bbox = {
+      xMin: Math.max(0, Math.min(1, frameMap.x + tBox.xMin * frameMap.w)),
+      yMin: Math.max(0, Math.min(1, frameMap.y + tBox.yMin * frameMap.h)),
+      xMax: Math.max(0, Math.min(1, frameMap.x + tBox.xMax * frameMap.w)),
+      yMax: Math.max(0, Math.min(1, frameMap.y + tBox.yMax * frameMap.h)),
+    };
+
+    const mappedKps = kps.map((kp) => ({
+      x: Math.max(0, Math.min(1, frameMap.x + kp.x * frameMap.w)),
+      y: Math.max(0, Math.min(1, frameMap.y + kp.y * frameMap.h)),
+    }));
+
+    if (
+      !isValidFaceGeometry(
+        bbox,
+        mappedKps[0],
+        mappedKps[1],
+        fullW,
+        fullH,
+        "blazeface"
+      )
+    ) {
+      continue;
+    }
+
+    const score = det.categories?.[0]?.score ?? 0;
+    out.push({
+      bbox,
+      rEye: mappedKps[0],
+      lEye: mappedKps[1],
+      keypoints: mappedKps,
+      score,
+    });
+  }
+  return out;
+}
+
+function detectOnTile(sourceElement, width, height, tile, includeBlaze = true) {
   const sx = Math.max(0, Math.floor(tile.x * width));
   const sy = Math.max(0, Math.floor(tile.y * height));
   const sw = Math.max(1, Math.min(width - sx, Math.floor(tile.w * width)));
   const sh = Math.max(1, Math.min(height - sy, Math.floor(tile.h * height)));
 
-  const scale = Math.min(1, 960 / Math.max(sw, sh));
+  const maxSide = Math.max(sw, sh);
+  const scale =
+    maxSide > 960 ? 960 / maxSide : maxSide < 320 ? Math.min(2, 320 / maxSide) : 1;
   const dstW = Math.max(1, Math.round(sw * scale));
   const dstH = Math.max(1, Math.round(sh * scale));
 
@@ -1848,10 +2841,10 @@ function detectOnTile(sourceElement, width, height, tile) {
 
     const tBox = computeLandmarkBbox(lm);
     const clippedAtInteriorSeam =
-      (tile.c > 0 && tBox.xMin < 0.015) ||
-      (tile.c < tile.cols - 1 && tBox.xMax > 0.985) ||
-      (tile.r > 0 && tBox.yMin < 0.015) ||
-      (tile.r < tile.rows - 1 && tBox.yMax > 0.985);
+      (tile.c > 0 && tBox.xMin < 0.008) ||
+      (tile.c < tile.cols - 1 && tBox.xMax > 0.992) ||
+      (tile.r > 0 && tBox.yMin < 0.008) ||
+      (tile.r < tile.rows - 1 && tBox.yMax > 0.992);
     if (clippedAtInteriorSeam) continue;
 
     const mappedLm = lm.map((pt) => ({
@@ -1863,15 +2856,35 @@ function detectOnTile(sourceElement, width, height, tile) {
     const eyes = getMeshEyeCenters(mappedLm);
     if (!eyes) continue;
 
+    const mappedBox = computeLandmarkBbox(mappedLm);
+    if (!isValidFaceGeometry(mappedBox, eyes.rEye, eyes.lEye, width, height, "mesh-478")) {
+      continue;
+    }
+
     remapped.push({
       landmarks: mappedLm,
       blendshapes: res.faceBlendshapes?.[i]?.categories || [],
-      bbox: computeLandmarkBbox(mappedLm),
+      bbox: mappedBox,
       rEye: eyes.rEye,
       lEye: eyes.lEye,
     });
   }
-  return remapped;
+
+  let remappedBlaze = [];
+  if (faceDetector && includeBlaze) {
+    const detRes = faceDetector.detect(tileCanvas);
+    remappedBlaze = collectBlazeCandidatesFromResult(detRes, dstW, dstH, {
+      ...tile,
+      sx,
+      sy,
+      sw,
+      sh,
+      fullW: width,
+      fullH: height,
+    });
+  }
+
+  return { mesh: remapped, blaze: remappedBlaze };
 }
 
 /**
@@ -1885,7 +2898,8 @@ async function detectSsdProfileFaces(
   height,
   isVideo,
   maxFaces,
-  cropSpec = null
+  cropSpec = null,
+  withLandmarks = false
 ) {
   if (!ssdNetReady || !faceApi || !width || !height) return [];
 
@@ -1898,8 +2912,14 @@ async function detectSsdProfileFaces(
     ? Math.max(1, Math.min(height - sy, Math.floor(cropSpec.h * height)))
     : height;
 
-  const maxDim = isVideo ? 384 : 1024;
-  const scale = Math.min(1, maxDim / Math.max(sw, sh));
+  const maxDim = isVideo ? (cropSpec ? 512 : 640) : (cropSpec ? 1024 : 1280);
+  const maxSide = Math.max(sw, sh);
+  const scale =
+    maxSide > maxDim
+      ? maxDim / maxSide
+      : cropSpec && maxSide < 384
+        ? Math.min(1.5, 384 / maxSide)
+        : 1;
   const dstW = Math.max(1, Math.round(sw * scale));
   const dstH = Math.max(1, Math.round(sh * scale));
 
@@ -1908,20 +2928,19 @@ async function detectSsdProfileFaces(
   ssdCtx.clearRect(0, 0, dstW, dstH);
   ssdCtx.drawImage(sourceElement, sx, sy, sw, sh, 0, 0, dstW, dstH);
 
-  const minConf = Math.max(
-    0.22,
-    Math.min(0.55, (parseFloat(confidenceSlider.value) || 0.15) + 0.08)
-  );
+  const th = getEngineConfidenceThresholds(confidenceSlider.value);
+  const minConf = isVideo ? th.ssdVideo : th.ssdImageProposal;
   const options = new faceApi.SsdMobilenetv1Options({
     minConfidence: minConf,
-    maxResults: maxFaces,
+    maxResults: Math.max(100, maxFaces),
   });
 
   let results;
   try {
-    results = landmark68NetReady
-      ? await faceApi.detectAllFaces(ssdCanvas, options).withFaceLandmarks()
-      : await faceApi.detectAllFaces(ssdCanvas, options);
+    results =
+      withLandmarks && landmark68NetReady
+        ? await faceApi.detectAllFaces(ssdCanvas, options).withFaceLandmarks()
+        : await faceApi.detectAllFaces(ssdCanvas, options);
   } catch (err) {
     console.warn("SSD profile detection error:", err);
     return [];
@@ -1931,20 +2950,38 @@ async function detectSsdProfileFaces(
   const cropY = sy / height;
   const cropW = sw / width;
   const cropH = sh / height;
+  const minBoxPx = isVideo ? 16 : 12;
+  const checkSeam = Boolean(cropSpec && (cropSpec.cols > 1 || cropSpec.rows > 1));
 
   const out = [];
   for (const item of results || []) {
     const det = item.detection || item;
     const box = det.box;
-    if (!box || box.width < 18 || box.height < 18) continue;
+    if (!box || box.width < minBoxPx || box.height < minBoxPx) continue;
     const aspect = box.width / box.height;
-    if (aspect > 2.4 || aspect < 0.35) continue;
+    if (aspect > 1.65 || aspect < 0.45) continue;
+
+    const tBox = {
+      xMin: box.x / dstW,
+      yMin: box.y / dstH,
+      xMax: (box.x + box.width) / dstW,
+      yMax: (box.y + box.height) / dstH,
+    };
+
+    if (checkSeam) {
+      const clippedAtInteriorSeam =
+        (cropSpec.c > 0 && tBox.xMin < 0.008) ||
+        (cropSpec.c < cropSpec.cols - 1 && tBox.xMax > 0.992) ||
+        (cropSpec.r > 0 && tBox.yMin < 0.008) ||
+        (cropSpec.r < cropSpec.rows - 1 && tBox.yMax > 0.992);
+      if (clippedAtInteriorSeam) continue;
+    }
 
     const bbox = {
-      xMin: Math.max(0, cropX + (box.x / dstW) * cropW),
-      yMin: Math.max(0, cropY + (box.y / dstH) * cropH),
-      xMax: Math.min(1, cropX + ((box.x + box.width) / dstW) * cropW),
-      yMax: Math.min(1, cropY + ((box.y + box.height) / dstH) * cropH),
+      xMin: Math.max(0, cropX + tBox.xMin * cropW),
+      yMin: Math.max(0, cropY + tBox.yMin * cropH),
+      xMax: Math.min(1, cropX + tBox.xMax * cropW),
+      yMax: Math.min(1, cropY + tBox.yMax * cropH),
     };
 
     const positions = item.landmarks?.positions || null;
@@ -1979,11 +3016,16 @@ async function detectSsdProfileFaces(
       lEye = { x: bbox.xMin + bw * 0.68, y: bbox.yMin + bh * 0.36, z: 0 };
     }
 
+    if (!isValidFaceGeometry(bbox, rEye, lEye, width, height, "ssd-profile")) {
+      continue;
+    }
+
     out.push({
       bbox,
       rEye,
       lEye,
       landmarks68: normLm68,
+      score: typeof det.score === "number" ? det.score : 0,
     });
   }
   return out;
@@ -2002,7 +3044,7 @@ function tryUpgradeSsdProfileWithMesh(sourceElement, width, height, ssdCand) {
   const sw = Math.max(1, ex - sx);
   const sh = Math.max(1, ey - sy);
 
-  const scale = Math.min(2, 320 / Math.max(sw, sh));
+  const scale = Math.min(5, 320 / Math.max(sw, sh));
   const dstW = Math.max(32, Math.round(sw * scale));
   const dstH = Math.max(32, Math.round(sh * scale));
   if (profileCropCanvas.width !== dstW) profileCropCanvas.width = dstW;
@@ -2012,40 +3054,72 @@ function tryUpgradeSsdProfileWithMesh(sourceElement, width, height, ssdCand) {
   profileCropCtx.drawImage(sourceElement, sx, sy, sw, sh, 0, 0, dstW, dstH);
 
   const res = faceLandmarker.detect(profileCropCanvas);
-  const lm = res?.faceLandmarks?.[0];
-  if (!lm || lm.length < 387) return null;
+  const faceList = res?.faceLandmarks || [];
+  if (!faceList.length) return null;
 
   const cropX = sx / width;
   const cropY = sy / height;
   const cropW = sw / width;
   const cropH = sh / height;
-  const mappedLm = lm.map((pt) => ({
-    x: Math.max(0, Math.min(1, cropX + pt.x * cropW)),
-    y: Math.max(0, Math.min(1, cropY + pt.y * cropH)),
-    z: pt.z * cropW,
-  }));
-  const eyes = getMeshEyeCenters(mappedLm);
-  if (!eyes) return null;
+  const candCx = (ssdCand.bbox.xMin + ssdCand.bbox.xMax) * 0.5;
+  const candCy = (ssdCand.bbox.yMin + ssdCand.bbox.yMax) * 0.5;
+  const candW = ssdCand.bbox.xMax - ssdCand.bbox.xMin;
+  const candH = ssdCand.bbox.yMax - ssdCand.bbox.yMin;
+  const maxCenterDist = 0.55 * Math.max(candW, candH);
 
-  return {
-    landmarks: mappedLm,
-    blendshapes: res.faceBlendshapes?.[0]?.categories || [],
-    bbox: computeLandmarkBbox(mappedLm),
-    rEye: eyes.rEye,
-    lEye: eyes.lEye,
-  };
+  let bestMatch = null;
+  let bestDist = Infinity;
+
+  for (let i = 0; i < faceList.length; i++) {
+    const lm = faceList[i];
+    if (!lm || lm.length < 387) continue;
+
+    const mappedLm = lm.map((pt) => ({
+      x: Math.max(0, Math.min(1, cropX + pt.x * cropW)),
+      y: Math.max(0, Math.min(1, cropY + pt.y * cropH)),
+      z: pt.z * cropW,
+    }));
+    const eyes = getMeshEyeCenters(mappedLm);
+    if (!eyes) continue;
+
+    const mappedBox = computeLandmarkBbox(mappedLm);
+    const boxCx = (mappedBox.xMin + mappedBox.xMax) * 0.5;
+    const boxCy = (mappedBox.yMin + mappedBox.yMax) * 0.5;
+    const centerDist = Math.hypot(boxCx - candCx, boxCy - candCy);
+    const overlaps =
+      Math.min(mappedBox.xMax, ssdCand.bbox.xMax) >
+        Math.max(mappedBox.xMin, ssdCand.bbox.xMin) &&
+      Math.min(mappedBox.yMax, ssdCand.bbox.yMax) >
+        Math.max(mappedBox.yMin, ssdCand.bbox.yMin);
+
+    if ((overlaps || centerDist < maxCenterDist) && centerDist < bestDist) {
+      bestDist = centerDist;
+      bestMatch = {
+        landmarks: mappedLm,
+        blendshapes: res.faceBlendshapes?.[i]?.categories || [],
+        bbox: mappedBox,
+        rEye: eyes.rEye,
+        lEye: eyes.lEye,
+      };
+    }
+  }
+
+  return bestMatch;
 }
 
 function createEmptyPipelineSlot() {
   return {
     tracks: [],
     cachedSsdFaces: [],
+    cachedSsdTiles: [],
     cachedTileFaces: [],
     cachedBlazeDets: [],
     lastSsdMs: 0,
     lastBlazeMs: 0,
     lastTileMs: 0,
     tileCycleCursor: 0,
+    ssdTileCursor: 0,
+    upgradeCursor: 0,
     frameCounter: 0,
   };
 }
@@ -2058,80 +3132,102 @@ async function runHybridDetection(sourceElement, isVideo, timestampMs, slot = nu
   const height = sourceElement.videoHeight || sourceElement.naturalHeight || 0;
   if (!width || !height) return [];
 
+  const th = getEngineConfidenceThresholds(confidenceSlider.value);
   const maxFaces = parseInt(maxFacesSelect.value, 10) || 50;
   const useCrowdTiles = !isVideo
-    ? Boolean(crowdTileCheckbox?.checked) || (maxFaces >= 20 && width >= 600)
+    ? Boolean(crowdTileCheckbox?.checked) || (maxFaces >= 15 && width >= 480)
     : Boolean(crowdTileCheckbox?.checked);
   const multiCamVideo = isVideo && activeCameras.length > 1;
   const forceImageMode =
     useCrowdTiles || multiCamVideo || Boolean(slot && slot.isImageStream);
 
   let meshCandidates = [];
-  let detList = [];
+  let blazeCandidates = [];
 
   if (forceImageMode) {
     await ensureRunningMode("IMAGE");
 
     const fullRes = faceLandmarker.detect(sourceElement);
-    mergeMeshCandidates(meshCandidates, collectMeshCandidatesFromResult(fullRes), maxFaces);
+    mergeMeshCandidates(
+      meshCandidates,
+      collectMeshCandidatesFromResult(fullRes, width, height),
+      maxFaces
+    );
 
-    if (faceDetector && maskModeCheckbox.checked) {
-      if (!isVideo || now - state.lastBlazeMs >= 300) {
+    if (faceDetector) {
+      if (!isVideo || now - state.lastBlazeMs >= 200) {
         const res = faceDetector.detect(sourceElement);
-        state.cachedBlazeDets = res?.detections || [];
+        state.cachedBlazeDets = collectBlazeCandidatesFromResult(res, width, height);
         state.lastBlazeMs = now;
       }
-      detList = state.cachedBlazeDets;
+      mergeMeshCandidates(blazeCandidates, state.cachedBlazeDets, maxFaces);
     } else {
       state.cachedBlazeDets = [];
     }
 
     if (useCrowdTiles && !isVideo) {
-      const grid3x2 = generateTileSpecs(3, 2, 0.25);
-      for (const tile of grid3x2) {
-        if (meshCandidates.length >= maxFaces) break;
-        mergeMeshCandidates(
-          meshCandidates,
-          detectOnTile(sourceElement, width, height, tile),
-          maxFaces
-        );
-      }
-
-      if (maxFaces >= 35 && width >= 900 && meshCandidates.length < maxFaces) {
-        const grid4x3 = generateTileSpecs(4, 3, 0.25);
-        for (let t = 0; t < grid4x3.length; t++) {
+      const scanTileGrid = async (cols, rows, overlap, yieldEvery = 0) => {
+        const grid = generateTileSpecs(cols, rows, overlap);
+        for (let t = 0; t < grid.length; t++) {
           if (meshCandidates.length >= maxFaces) break;
-          mergeMeshCandidates(
-            meshCandidates,
-            detectOnTile(sourceElement, width, height, grid4x3[t]),
-            maxFaces
+          const tileRes = detectOnTile(
+            sourceElement,
+            width,
+            height,
+            grid[t],
+            Boolean(faceDetector)
           );
-          if (t % 4 === 3) {
+          mergeMeshCandidates(meshCandidates, tileRes.mesh, maxFaces);
+          mergeMeshCandidates(blazeCandidates, tileRes.blaze, maxFaces);
+          if (yieldEvery > 0 && t % yieldEvery === yieldEvery - 1) {
             await new Promise((r) => setTimeout(r, 0));
           }
         }
+      };
+
+      await scanTileGrid(3, 2, 0.28, 0);
+
+      if (maxFaces >= 25 && width >= 640 && meshCandidates.length < maxFaces) {
+        await scanTileGrid(4, 3, 0.28, 4);
+      }
+
+      if (maxFaces >= 60 && width >= 1200 && meshCandidates.length < maxFaces) {
+        await scanTileGrid(5, 4, 0.28, 4);
       }
     } else if (useCrowdTiles && isVideo) {
-      const grid3x2 = generateTileSpecs(3, 2, 0.25);
-      if (now - state.lastTileMs >= 140) {
+      const grid3x2 = generateTileSpecs(3, 2, 0.28);
+      const includeVideoTileBlaze = Boolean(faceDetector && maskModeCheckbox.checked);
+      for (let step = 0; step < 2; step++) {
         const tileIdx = state.tileCycleCursor % grid3x2.length;
-        const tileCands = detectOnTile(sourceElement, width, height, grid3x2[tileIdx]);
+        const tileRes = detectOnTile(
+          sourceElement,
+          width,
+          height,
+          grid3x2[tileIdx],
+          includeVideoTileBlaze
+        );
         const existingIdx = state.cachedTileFaces.findIndex((e) => e.tileIdx === tileIdx);
-        const tileSlot = { tileIdx, timestamp: now, candidates: tileCands };
+        const tileSlot = {
+          tileIdx,
+          timestamp: now,
+          mesh: tileRes.mesh,
+          blaze: tileRes.blaze,
+        };
         if (existingIdx >= 0) {
           state.cachedTileFaces[existingIdx] = tileSlot;
         } else {
           state.cachedTileFaces.push(tileSlot);
         }
         state.tileCycleCursor = (state.tileCycleCursor + 1) % grid3x2.length;
-        state.lastTileMs = now;
       }
+      state.lastTileMs = now;
 
       for (let i = state.cachedTileFaces.length - 1; i >= 0; i--) {
-        if (now - state.cachedTileFaces[i].timestamp > 950) {
+        if (now - state.cachedTileFaces[i].timestamp > 2500) {
           state.cachedTileFaces.splice(i, 1);
         } else {
-          mergeMeshCandidates(meshCandidates, state.cachedTileFaces[i].candidates, maxFaces);
+          mergeMeshCandidates(meshCandidates, state.cachedTileFaces[i].mesh, maxFaces);
+          mergeMeshCandidates(blazeCandidates, state.cachedTileFaces[i].blaze, maxFaces);
         }
       }
     }
@@ -2142,49 +3238,102 @@ async function runHybridDetection(sourceElement, isVideo, timestampMs, slot = nu
     const lmResults = isVideo
       ? faceLandmarker.detectForVideo(sourceElement, timestampMs)
       : faceLandmarker.detect(sourceElement);
-    mergeMeshCandidates(meshCandidates, collectMeshCandidatesFromResult(lmResults), maxFaces);
+    mergeMeshCandidates(
+      meshCandidates,
+      collectMeshCandidatesFromResult(lmResults, width, height),
+      maxFaces
+    );
 
-    if (faceDetector && maskModeCheckbox.checked) {
-      if (!isVideo || now - state.lastBlazeMs >= 300) {
+    if (faceDetector) {
+      if (!isVideo || now - state.lastBlazeMs >= 200) {
         const res = isVideo
           ? faceDetector.detectForVideo(sourceElement, timestampMs)
           : faceDetector.detect(sourceElement);
-        state.cachedBlazeDets = res?.detections || [];
+        state.cachedBlazeDets = collectBlazeCandidatesFromResult(res, width, height);
         state.lastBlazeMs = now;
       }
-      detList = state.cachedBlazeDets;
+      mergeMeshCandidates(blazeCandidates, state.cachedBlazeDets, maxFaces);
     } else {
       state.cachedBlazeDets = [];
     }
   }
 
-  // SSD MobileNet v1 side-profile detection (45°-90° yaw), time-budgeted on video
+  // SSD MobileNet v1 side-profile & crowd detection (45°-90° yaw), multi-scale on images & round-robin on video
   let ssdCandidates = [];
   let ranSsdThisFrame = false;
   if (ssdNetReady) {
     if (!isVideo) {
-      const ssdPools = [
-        ...(await detectSsdProfileFaces(sourceElement, width, height, false, maxFaces)),
-      ];
-      if (useCrowdTiles && width >= 1000 && meshCandidates.length < maxFaces) {
-        const ssdGrid = generateTileSpecs(2, 2, 0.2);
-        for (const tile of ssdGrid) {
-          if (meshCandidates.length + ssdPools.length >= maxFaces) break;
-          const tileSsd = await detectSsdProfileFaces(
-            sourceElement,
-            width,
-            height,
-            false,
-            maxFaces,
-            tile
-          );
-          ssdPools.push(...tileSsd);
+      const ssdUniquePool = [];
+      const addUniqueSsd = (list) => {
+        for (const cand of list) {
+          if (meshCandidates.length + ssdUniquePool.length >= maxFaces) break;
+          const covered =
+            meshCandidates.some((m) =>
+              isDuplicateFace(m.bbox, m.rEye, m.lEye, cand.bbox, cand.rEye, cand.lEye)
+            ) ||
+            ssdUniquePool.some((s) =>
+              isDuplicateFace(s.bbox, s.rEye, s.lEye, cand.bbox, cand.rEye, cand.lEye)
+            );
+          if (!covered) {
+            ssdUniquePool.push(cand);
+          }
+        }
+      };
+
+      addUniqueSsd(
+        await detectSsdProfileFaces(
+          sourceElement,
+          width,
+          height,
+          false,
+          maxFaces,
+          null,
+          !useCrowdTiles
+        )
+      );
+
+      if (useCrowdTiles) {
+        const runSsdTileGrid = async (cols, rows) => {
+          const grid = generateTileSpecs(cols, rows, 0.25);
+          for (const tile of grid) {
+            if (meshCandidates.length + ssdUniquePool.length >= maxFaces) break;
+            const tileSsd = await detectSsdProfileFaces(
+              sourceElement,
+              width,
+              height,
+              false,
+              maxFaces,
+              tile,
+              false
+            );
+            addUniqueSsd(tileSsd);
+            await new Promise((r) => setTimeout(r, 0));
+          }
+        };
+
+        if (width >= 500 && meshCandidates.length + ssdUniquePool.length < maxFaces) {
+          await runSsdTileGrid(2, 2);
+        }
+        if (
+          maxFaces >= 35 &&
+          width >= 900 &&
+          meshCandidates.length + ssdUniquePool.length < maxFaces
+        ) {
+          await runSsdTileGrid(3, 2);
+        }
+        if (
+          maxFaces >= 75 &&
+          width >= 1400 &&
+          meshCandidates.length + ssdUniquePool.length < maxFaces
+        ) {
+          await runSsdTileGrid(4, 3);
         }
       }
 
       await ensureRunningMode("IMAGE");
-      for (const cand of ssdPools) {
-        if (meshCandidates.length >= maxFaces) break;
+      for (let i = 0; i < ssdUniquePool.length; i++) {
+        if (meshCandidates.length + ssdCandidates.length >= maxFaces) break;
+        const cand = ssdUniquePool[i];
         const covered =
           meshCandidates.some((m) =>
             isDuplicateFace(m.bbox, m.rEye, m.lEye, cand.bbox, cand.rEye, cand.lEye)
@@ -2197,16 +3346,62 @@ async function runHybridDetection(sourceElement, isVideo, timestampMs, slot = nu
         const upgraded = tryUpgradeSsdProfileWithMesh(sourceElement, width, height, cand);
         if (upgraded) {
           mergeMeshCandidates(meshCandidates, [upgraded], maxFaces);
-        } else {
+        } else if ((cand.score || 0) >= th.ssdUnverifiedKeep) {
           ssdCandidates.push(cand);
+        }
+        if (i > 0 && i % 8 === 0) {
+          await new Promise((r) => setTimeout(r, 0));
+        }
+      }
+    } else if (useCrowdTiles) {
+      const ssdSlots = [null, ...generateTileSpecs(2, 2, 0.25)];
+      const ssdSlotIntervalMs = meshCandidates.length === 0 ? 220 : 280;
+      if (now - state.lastSsdMs >= ssdSlotIntervalMs) {
+        ranSsdThisFrame = true;
+        state.lastSsdMs = now;
+        const slotIdx = state.ssdTileCursor % ssdSlots.length;
+        const fresh = await detectSsdProfileFaces(
+          sourceElement,
+          width,
+          height,
+          true,
+          maxFaces,
+          ssdSlots[slotIdx],
+          false
+        );
+        const existingIdx = state.cachedSsdTiles.findIndex((e) => e.slotIdx === slotIdx);
+        const entry = { slotIdx, timestamp: now, candidates: fresh };
+        if (existingIdx >= 0) {
+          state.cachedSsdTiles[existingIdx] = entry;
+        } else {
+          state.cachedSsdTiles.push(entry);
+        }
+        state.ssdTileCursor = (state.ssdTileCursor + 1) % ssdSlots.length;
+      }
+
+      for (let i = state.cachedSsdTiles.length - 1; i >= 0; i--) {
+        if (now - state.cachedSsdTiles[i].timestamp > 3000) {
+          state.cachedSsdTiles.splice(i, 1);
+        } else {
+          mergeMeshCandidates(ssdCandidates, state.cachedSsdTiles[i].candidates, maxFaces);
         }
       }
     } else {
-      const ssdIntervalMs = meshCandidates.length === 0 ? 380 : 950;
+      state.cachedSsdTiles.length = 0;
+      const ssdIntervalMs = meshCandidates.length === 0 ? 380 : 900;
+      const expireMs = ssdIntervalMs + 600;
       if (now - state.lastSsdMs >= ssdIntervalMs) {
         ranSsdThisFrame = true;
         state.lastSsdMs = now;
-        const fresh = await detectSsdProfileFaces(sourceElement, width, height, true, maxFaces);
+        const fresh = await detectSsdProfileFaces(
+          sourceElement,
+          width,
+          height,
+          true,
+          maxFaces,
+          null,
+          maxFaces <= 10
+        );
         if (fresh.length > 0) {
           state.cachedSsdFaces.length = 0;
           for (const c of fresh) {
@@ -2214,14 +3409,14 @@ async function runHybridDetection(sourceElement, isVideo, timestampMs, slot = nu
           }
         } else {
           for (let i = state.cachedSsdFaces.length - 1; i >= 0; i--) {
-            if (now - state.cachedSsdFaces[i].timestamp > 220) {
+            if (now - state.cachedSsdFaces[i].timestamp > expireMs) {
               state.cachedSsdFaces.splice(i, 1);
             }
           }
         }
       } else {
         for (let i = state.cachedSsdFaces.length - 1; i >= 0; i--) {
-          if (now - state.cachedSsdFaces[i].timestamp > 450) {
+          if (now - state.cachedSsdFaces[i].timestamp > expireMs) {
             state.cachedSsdFaces.splice(i, 1);
           }
         }
@@ -2230,6 +3425,37 @@ async function runHybridDetection(sourceElement, isVideo, timestampMs, slot = nu
     }
   } else {
     state.cachedSsdFaces.length = 0;
+    state.cachedSsdTiles.length = 0;
+  }
+
+  // Verify / upgrade uncovered BlazeFace proposals on images (even when SSD is unavailable)
+  if (!isVideo && blazeCandidates.length > 0 && meshCandidates.length + ssdCandidates.length < maxFaces) {
+    await ensureRunningMode("IMAGE");
+    const keptBlaze = [];
+    let upgradeChecks = 0;
+    for (const cand of blazeCandidates) {
+      if (meshCandidates.length + ssdCandidates.length + keptBlaze.length >= maxFaces) break;
+      const covered =
+        meshCandidates.some((m) =>
+          isDuplicateFace(m.bbox, m.rEye, m.lEye, cand.bbox, cand.rEye, cand.lEye)
+        ) ||
+        ssdCandidates.some((s) =>
+          isDuplicateFace(s.bbox, s.rEye, s.lEye, cand.bbox, cand.rEye, cand.lEye)
+        );
+      if (covered) continue;
+
+      const upgraded = tryUpgradeSsdProfileWithMesh(sourceElement, width, height, cand);
+      if (upgraded) {
+        mergeMeshCandidates(meshCandidates, [upgraded], maxFaces);
+      } else if ((cand.score || 0) >= th.blazeUnverifiedKeep) {
+        keptBlaze.push(cand);
+      }
+      upgradeChecks++;
+      if (upgradeChecks % 8 === 0) {
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    }
+    blazeCandidates = keptBlaze;
   }
 
   // 1) Collect lightweight candidate stubs (NO per-frame getImageData or toDataURL yet)
@@ -2318,22 +3544,10 @@ async function runHybridDetection(sourceElement, isVideo, timestampMs, slot = nu
     });
   }
 
-  for (const det of detList) {
+  for (const cand of blazeCandidates) {
     if (rawFaces.length >= maxFaces) break;
-    const bb = det.boundingBox;
-    if (!bb || !width || !height) continue;
-
-    const bbox = {
-      xMin: Math.max(0, bb.originX / width),
-      yMin: Math.max(0, bb.originY / height),
-      xMax: Math.min(1, (bb.originX + bb.width) / width),
-      yMax: Math.min(1, (bb.originY + bb.height) / height),
-    };
-    if (det.keypoints?.length < 2) continue;
-
-    const kps = det.keypoints;
-    const rEye = kps[0];
-    const lEye = kps[1];
+    if (isVideo && (cand.score || 0) < th.blazeUnverifiedKeep) continue;
+    const { bbox, rEye, lEye, keypoints: kps } = cand;
     const alreadyCovered = rawFaces.some((u) =>
       isDuplicateFace(u.bbox, u.rEye, u.lEye, bbox, rEye, lEye)
     );
@@ -2382,37 +3596,74 @@ async function runHybridDetection(sourceElement, isVideo, timestampMs, slot = nu
     return isVideo ? cxB - cxA : cxA - cxB;
   });
 
-  // 2) Exclusive Face-Size-Adaptive Spatial Track Matching (BEFORE pixel extraction)
+  // 2) Predictive Multi-Cue Hungarian Tracking & Velocity-Adaptive Bbox Smoothing
   state.frameCounter++;
-  const trackPairs = [];
+  const bboxIoU = (a, b) => {
+    const ix0 = Math.max(a.xMin, b.xMin);
+    const iy0 = Math.max(a.yMin, b.yMin);
+    const ix1 = Math.min(a.xMax, b.xMax);
+    const iy1 = Math.min(a.yMax, b.yMax);
+    const iw = Math.max(0, ix1 - ix0);
+    const ih = Math.max(0, iy1 - iy0);
+    const inter = iw * ih;
+    if (inter <= 0) return 0;
+    const areaA = Math.max(1e-6, (a.xMax - a.xMin) * (a.yMax - a.yMin));
+    const areaB = Math.max(1e-6, (b.xMax - b.xMin) * (b.yMax - b.yMin));
+    return inter / (areaA + areaB - inter);
+  };
 
-  for (let i = 0; i < rawFaces.length; i++) {
-    const face = rawFaces[i];
-    const cx = (face.bbox.xMin + face.bbox.xMax) / 2;
-    const cy = (face.bbox.yMin + face.bbox.yMax) / 2;
-    const faceW = face.bbox.xMax - face.bbox.xMin;
-    const faceH = face.bbox.yMax - face.bbox.yMin;
-    const maxRadius = Math.min(0.14, Math.max(faceW, faceH) * 1.35);
-
-    for (let t = 0; t < tracks.length; t++) {
-      const tr = tracks[t];
-      const d = Math.hypot(cx - tr.cx, cy - tr.cy);
-      if (d < maxRadius) {
-        trackPairs.push({ faceIdx: i, trackIdx: t, dist: d });
-      }
-    }
-  }
-
-  trackPairs.sort((a, b) => a.dist - b.dist);
-  const usedFaces = new Set();
   const usedTracks = new Set();
   const faceTracks = new Array(rawFaces.length);
 
-  for (const pair of trackPairs) {
-    if (usedFaces.has(pair.faceIdx) || usedTracks.has(pair.trackIdx)) continue;
-    usedFaces.add(pair.faceIdx);
-    usedTracks.add(pair.trackIdx);
-    faceTracks[pair.faceIdx] = tracks[pair.trackIdx];
+  if (rawFaces.length > 0 && tracks.length > 0) {
+    const affinityMatrix = rawFaces.map((face) => {
+      const cx = (face.bbox.xMin + face.bbox.xMax) / 2;
+      const cy = (face.bbox.yMin + face.bbox.yMax) / 2;
+      const faceW = Math.max(1e-4, face.bbox.xMax - face.bbox.xMin);
+      const faceH = Math.max(1e-4, face.bbox.yMax - face.bbox.yMin);
+      const faceScale = Math.max(faceW, faceH);
+      const faceArea = faceW * faceH;
+      const maxRadius = Math.min(0.14, faceScale * 1.35);
+
+      return tracks.map((tr) => {
+        const dt = Math.min(0.35, Math.max(0, (now - tr.lastSeen) / 1000));
+        const dxPred = (tr.vx || 0) * dt;
+        const dyPred = (tr.vy || 0) * dt;
+        const predCx = tr.cx + dxPred;
+        const predCy = tr.cy + dyPred;
+        const baseBox = tr.smoothBbox || {
+          xMin: tr.cx - faceW * 0.5,
+          yMin: tr.cy - faceH * 0.5,
+          xMax: tr.cx + faceW * 0.5,
+          yMax: tr.cy + faceH * 0.5,
+        };
+        const predBox = {
+          xMin: baseBox.xMin + dxPred,
+          yMin: baseBox.yMin + dyPred,
+          xMax: baseBox.xMax + dxPred,
+          yMax: baseBox.yMax + dyPred,
+        };
+        const dist = Math.hypot(cx - predCx, cy - predCy);
+        const iou = bboxIoU(face.bbox, predBox);
+        if (dist >= maxRadius && iou <= 0.12) return 0;
+
+        const trArea = Math.max(
+          1e-6,
+          (predBox.xMax - predBox.xMin) * (predBox.yMax - predBox.yMin)
+        );
+        const areaRatio = Math.min(faceArea, trArea) / Math.max(faceArea, trArea);
+        return iou * 45 + Math.exp(-dist / Math.max(0.03, faceScale)) * 35 + areaRatio * 20;
+      });
+    });
+
+    const assignedCols = solveHungarianMax(affinityMatrix);
+    for (let i = 0; i < rawFaces.length; i++) {
+      const col = assignedCols[i];
+      if (col >= 0 && affinityMatrix[i][col] > 0) {
+        usedTracks.add(col);
+        faceTracks[i] = tracks[col];
+      }
+    }
   }
 
   for (let i = 0; i < rawFaces.length; i++) {
@@ -2425,39 +3676,55 @@ async function runHybridDetection(sourceElement, isVideo, timestampMs, slot = nu
       tr = {
         cx,
         cy,
+        vx: 0,
+        vy: 0,
         lastSeen: now,
         smoothBbox: { ...face.bbox },
         lastFaceSnapshot: null,
         cachedAppearance: null,
         cachedMaskInfo: null,
         cachedBoneRatios: null,
+        cachedQuality: null,
         lastAppearanceMs: 0,
         deepDescriptor: null,
         deepQualitySum: 0,
         cnnEmotionScores: null,
         smoothedEmotionScores: null,
         smoothedMaskScore: 20,
+        geomSeenCount: 0,
+        baselineGeom: null,
+        baselineCount: 0,
         personScoreEma: Object.create(null),
         lockedPerson: null,
         lockedScore: 0,
         lastDeepMs: 0,
         lastExprMs: 0,
+        cachedUpgradeFacs: null,
+        cachedUpgradeGeom: null,
+        lastMeshUpgradeMs: 0,
       };
       tracks.push(tr);
       faceTracks[i] = tr;
     } else {
       const prevCx = tr.cx;
       const prevCy = tr.cy;
+      const dtTrack = Math.max(0.016, Math.min(0.35, (now - tr.lastSeen) / 1000));
+      const moveDist = Math.hypot(cx - prevCx, cy - prevCy);
+      const instVx = Math.max(-1.5, Math.min(1.5, (cx - prevCx) / dtTrack));
+      const instVy = Math.max(-1.5, Math.min(1.5, (cy - prevCy) / dtTrack));
+      tr.vx = (tr.vx || 0) * 0.65 + instVx * 0.35;
+      tr.vy = (tr.vy || 0) * 0.65 + instVy * 0.35;
       tr.cx = cx;
       tr.cy = cy;
       tr.lastSeen = now;
 
-      if (tr.smoothBbox && Math.hypot(cx - prevCx, cy - prevCy) < 0.08) {
+      if (tr.smoothBbox && moveDist < 0.08) {
+        const alpha = Math.min(0.85, Math.max(0.22, 0.22 + moveDist * 14));
         tr.smoothBbox = {
-          xMin: tr.smoothBbox.xMin * 0.35 + face.bbox.xMin * 0.65,
-          yMin: tr.smoothBbox.yMin * 0.35 + face.bbox.yMin * 0.65,
-          xMax: tr.smoothBbox.xMax * 0.35 + face.bbox.xMax * 0.65,
-          yMax: tr.smoothBbox.yMax * 0.35 + face.bbox.yMax * 0.65,
+          xMin: tr.smoothBbox.xMin * (1 - alpha) + face.bbox.xMin * alpha,
+          yMin: tr.smoothBbox.yMin * (1 - alpha) + face.bbox.yMin * alpha,
+          xMax: tr.smoothBbox.xMax * (1 - alpha) + face.bbox.xMax * alpha,
+          yMax: tr.smoothBbox.yMax * (1 - alpha) + face.bbox.yMax * alpha,
         };
       } else {
         tr.smoothBbox = { ...face.bbox };
@@ -2467,7 +3734,7 @@ async function runHybridDetection(sourceElement, isVideo, timestampMs, slot = nu
     face.track = tr;
   }
 
-  // 3) Cached Appearance, Mask & Bone Extraction (throttled per track on video)
+  // 3) Cached Appearance, RootLBP, Quality, Mask Hysteresis & Bone Extraction (throttled per track on video)
   const appearanceIntervalMs = rawFaces.length <= 6 ? 260 : 550;
   let appearanceUpdates = 0;
 
@@ -2491,10 +3758,12 @@ async function runHybridDetection(sourceElement, isVideo, timestampMs, slot = nu
         face.pose?.yawDeg || 0
       );
       const alignedPixels = alignedCtx.getImageData(0, 0, 96, 96);
-      const rawMaskInfo = detectMaskFromAlignedPixels(alignedPixels, face.pose);
+      const cvQuality = assessFaceCropQuality(alignedPixels, face.pose, face.facePx);
+      const rawMaskInfo = detectMaskFromAlignedPixels(alignedPixels, face.pose, face.facePx);
       const { upperAppearance, fullAppearance } =
         extractAlignedAppearanceFeatures(alignedPixels);
       const periocularDescriptor = extractPeriocularDescriptor(alignedPixels);
+      const lbpDescriptor = extractUniformLbpDescriptor(alignedPixels);
       const boneRatios = face.landmarks
         ? extractBoneProportions(face.landmarks, width, height)
         : null;
@@ -2503,17 +3772,24 @@ async function runHybridDetection(sourceElement, isVideo, timestampMs, slot = nu
         upperAppearance,
         fullAppearance,
         periocularDescriptor,
+        lbpDescriptor,
         _upperCentered: centerAppearanceChannels(upperAppearance, 7),
         _fullCentered: centerAppearanceChannels(fullAppearance, 7),
       };
+      tr.cachedQuality = cvQuality;
       tr.cachedBoneRatios = boneRatios;
       tr.lastAppearanceMs = now;
 
       const rawScore = rawMaskInfo.maskScore ?? 20;
       tr.smoothedMaskScore =
         tr.cachedMaskInfo !== null ? tr.smoothedMaskScore * 0.65 + rawScore * 0.35 : rawScore;
-      const maskThresh = Math.abs(face.pose?.yawDeg || 0) >= 48 ? 64 : 46;
-      const isMaskedSmooth = tr.smoothedMaskScore >= maskThresh;
+      const isProfileMask = Math.abs(face.pose?.yawDeg || 0) >= 48;
+      const enterThresh = isProfileMask ? 64 : 48;
+      const exitThresh = isProfileMask ? 52 : 38;
+      const prevMasked = Boolean(tr.cachedMaskInfo?.isMasked);
+      const isMaskedSmooth = prevMasked
+        ? tr.smoothedMaskScore > exitThresh
+        : tr.smoothedMaskScore >= enterThresh;
       tr.cachedMaskInfo = {
         isMasked: isMaskedSmooth,
         maskScore: Math.round(tr.smoothedMaskScore),
@@ -2527,66 +3803,143 @@ async function runHybridDetection(sourceElement, isVideo, timestampMs, slot = nu
     face.upperAppearance = tr.cachedAppearance.upperAppearance;
     face.fullAppearance = tr.cachedAppearance.fullAppearance;
     face.periocularDescriptor = tr.cachedAppearance.periocularDescriptor;
+    face.lbpDescriptor = tr.cachedAppearance.lbpDescriptor;
     face._upperCentered = tr.cachedAppearance._upperCentered;
     face._fullCentered = tr.cachedAppearance._fullCentered;
+    face.cvQuality = tr.cachedQuality;
     face.boneRatios = tr.cachedBoneRatios;
     face.maskInfo = { ...tr.cachedMaskInfo };
   }
 
-  // 4) Time-Budgeted Deep ResNet + EmotionCNN Neural Inference (never collides with SSD frame)
+  // 3b) Video round-robin zoomed 478-mesh upgrade for non-mesh crowd faces (SSD / BlazeFace)
+  if (isVideo && forceImageMode && faceLandmarker && rawFaces.length > 0) {
+    const missingCandidates = [];
+    const refreshCandidates = [];
+    const totalFaces = rawFaces.length;
+    const startCursor = state.upgradeCursor % totalFaces;
+
+    for (let step = 0; step < totalFaces; step++) {
+      const idx = (startCursor + step) % totalFaces;
+      const face = rawFaces[idx];
+      const tr = faceTracks[idx];
+      if (face.landmarks || face.coasted) continue;
+      if (!tr.lastMeshUpgradeMs || now - tr.lastMeshUpgradeMs >= 1400) {
+        if (!tr.cachedUpgradeFacs) {
+          missingCandidates.push(idx);
+        } else {
+          refreshCandidates.push(idx);
+        }
+      }
+    }
+
+    const upgradeQueue = missingCandidates.concat(refreshCandidates).slice(0, 3);
+    for (const idx of upgradeQueue) {
+      const face = rawFaces[idx];
+      const tr = faceTracks[idx];
+      const upgraded = tryUpgradeSsdProfileWithMesh(sourceElement, width, height, face);
+      tr.lastMeshUpgradeMs = now;
+      if (upgraded) {
+        face.landmarks = upgraded.landmarks;
+        face.blendshapes = upgraded.blendshapes;
+        const effMasked = Boolean(face.maskInfo.isMasked && maskModeCheckbox.checked);
+        const upgFacs = computeFacsEmotionScores(
+          upgraded.blendshapes,
+          effMasked,
+          face.facePx
+        );
+        const upgGeomAU = extractGeometricActionUnits(upgraded.landmarks, width, height);
+        if (upgGeomAU) {
+          updateTrackGeometricBaseline(tr, upgGeomAU, upgFacs);
+        }
+        const upgGeom = upgGeomAU
+          ? computeGeometricEmotionScores(upgGeomAU, tr.baselineGeom, effMasked)
+          : null;
+        tr.cachedUpgradeFacs = upgFacs;
+        tr.cachedUpgradeGeom = upgGeom;
+      }
+    }
+    state.upgradeCursor = (startCursor + Math.max(1, upgradeQueue.length)) % totalFaces;
+  }
+
+  // 4) Independent Time-Budgeted Deep ResNet Identity + EmotionCNN Inference
   const minThreshold = parseInt(thresholdSlider.value, 10) || 55;
-  const neuralJobs = [];
+  const deepJobs = [];
+  const exprJobs = [];
 
   for (let i = 0; i < rawFaces.length; i++) {
     const face = rawFaces[i];
     const tr = faceTracks[i];
     const isLockedStrong = Boolean(tr.lockedPerson && tr.lockedScore >= minThreshold + 8);
     const deepIntervalMs = isLockedStrong ? (rawFaces.length > 10 ? 1400 : 950) : 380;
-    const exprIntervalMs = rawFaces.length <= 6 ? 350 : 750;
 
-    const needDeep =
+    if (
       deepNetReady &&
-      (!isVideo || !tr.deepDescriptor || now - tr.lastDeepMs >= deepIntervalMs);
-    const needExpr =
+      capturedSamples.length > 0 &&
+      (!isVideo || !tr.deepDescriptor || now - tr.lastDeepMs >= deepIntervalMs)
+    ) {
+      const missingInitialDeep = !tr.deepDescriptor;
+      if (!(isVideo && ranSsdThisFrame && !missingInitialDeep)) {
+        deepJobs.push({
+          idx: i,
+          priority: missingInitialDeep ? -1000000 : tr.lastDeepMs || 0,
+        });
+      }
+    }
+
+    const hasMeshEmotion = Boolean(
+      face.landmarks ||
+        face.blendshapes?.length ||
+        (tr.cachedUpgradeFacs && now - tr.lastMeshUpgradeMs <= 2200)
+    );
+    const exprIntervalMs =
+      rawFaces.length <= 8 ? 300 : rawFaces.length <= 25 ? 600 : 1000;
+    const allowExprForFace =
+      (!face.maskInfo.isMasked && Math.abs(face.pose?.yawDeg || 0) < 75) ||
+      !hasMeshEmotion;
+
+    if (
       expressionNetReady &&
-      !face.maskInfo.isMasked &&
-      !face.pose?.isExtremeProfile &&
-      (!isVideo || !tr.cnnEmotionScores || now - tr.lastExprMs >= exprIntervalMs);
-
-    const missingInitial =
-      (deepNetReady && !tr.deepDescriptor) ||
-      (expressionNetReady &&
-        !face.maskInfo.isMasked &&
-        !face.pose?.isExtremeProfile &&
-        !tr.cnnEmotionScores);
-
-    if (needDeep || needExpr) {
-      if (isVideo && ranSsdThisFrame && !missingInitial) continue;
-      neuralJobs.push({
-        idx: i,
-        needDeep,
-        needExpr,
-        priority: missingInitial
-          ? -1000000
-          : Math.min(tr.lastDeepMs || 0, tr.lastExprMs || 0),
-      });
+      allowExprForFace &&
+      (!isVideo || !tr.cnnEmotionScores || now - tr.lastExprMs >= exprIntervalMs)
+    ) {
+      let priority = tr.lastExprMs || 0;
+      if (!tr.cnnEmotionScores && !hasMeshEmotion) {
+        priority = -3000000;
+      } else if (!tr.cnnEmotionScores) {
+        priority = -2000000;
+      }
+      exprJobs.push({ idx: i, priority });
     }
   }
 
   if (isVideo) {
-    const budget = ranSsdThisFrame ? 1 : MAX_NEURAL_PER_VIDEO_FRAME;
-    if (neuralJobs.length > budget) {
-      neuralJobs.sort((a, b) => a.priority - b.priority);
-      neuralJobs.length = budget;
+    const deepBudget = ranSsdThisFrame ? 1 : MAX_NEURAL_PER_VIDEO_FRAME;
+    if (deepJobs.length > deepBudget) {
+      deepJobs.sort((a, b) => a.priority - b.priority);
+      deepJobs.length = deepBudget;
+    }
+
+    const exprBudget = exprJobs.some((j) => j.priority <= -2000000)
+      ? 12
+      : MAX_EXPR_PER_VIDEO_FRAME;
+    if (exprJobs.length > exprBudget) {
+      exprJobs.sort((a, b) => a.priority - b.priority);
+      exprJobs.length = exprBudget;
     }
   }
 
-  for (let j = 0; j < neuralJobs.length; j++) {
-    const job = neuralJobs[j];
+  // 4a) Run Deep ResNet-34 Identity Embeddings on 150x150 aligned crops
+  for (let j = 0; j < deepJobs.length; j++) {
+    const job = deepJobs[j];
     const face = rawFaces[job.idx];
     const tr = faceTracks[job.idx];
 
     try {
+      if (tr.deepDescriptor && tr.deepQualitySum >= 1.4 && face.cvQuality?.isBlurry) {
+        tr.lastDeepMs = now;
+        continue;
+      }
+
       alignFaceToCanvas(
         sourceElement,
         face.rEye,
@@ -2597,101 +3950,199 @@ async function runHybridDetection(sourceElement, isVideo, timestampMs, slot = nu
         face.pose?.yawDeg || 0
       );
 
-      if (face.facePx > 0 && face.facePx < 75) {
-        enhanceSmallFaceCrop(deepCropCtx, 150, 150);
+      if (
+        (face.facePx > 0 && face.facePx < 85) ||
+        face.cvQuality?.isPoorLighting ||
+        face.cvQuality?.isBlurry
+      ) {
+        normalizeFacePhotometry(deepCropCtx, 150, 150, face.cvQuality);
       }
 
-      if (job.needDeep) {
-        const desc = await faceApi.computeFaceDescriptor(deepCropCanvas);
-        if (desc) {
-          const arr = Array.from(desc);
-          const yawRad = (Math.abs(face.pose?.yawDeg || 0) * Math.PI) / 180;
-          const q =
-            Math.max(0.25, Math.min(1.0, (face.facePx || 80) / 90)) *
-            Math.max(0.35, Math.cos(yawRad));
-
-          if (tr.deepDescriptor) {
-            const unitDist = euclideanDistance(
-              l2Normalize(tr.deepDescriptor),
-              l2Normalize(arr)
-            );
-            if (unitDist !== null && unitDist > 0.58) {
-              tr.deepDescriptor = arr;
-              tr.deepQualitySum = q;
-              tr.personScoreEma = Object.create(null);
-              tr.lockedPerson = null;
-              tr.lockedScore = 0;
-            } else {
-              const prevW = Math.min(4.0, tr.deepQualitySum || 1.0);
-              tr.deepDescriptor = averageFeatureVectors(
-                [tr.deepDescriptor, arr],
-                true,
-                [prevW, q]
-              );
-              tr.deepQualitySum = Math.min(5.0, prevW + q);
+      const desc = await faceApi.computeFaceDescriptor(deepCropCanvas);
+      if (desc) {
+        const arr = Array.from(desc);
+        const yawRad = (Math.abs(face.pose?.yawDeg || 0) * Math.PI) / 180;
+        let blinkFactor = 1.0;
+        if (face.blendshapes && face.blendshapes.length) {
+          let blinkSum = 0;
+          for (let bi = 0; bi < face.blendshapes.length; bi++) {
+            const nm = face.blendshapes[bi].categoryName;
+            if (nm === "eyeBlinkLeft" || nm === "eyeBlinkRight") {
+              blinkSum += face.blendshapes[bi].score;
             }
-          } else {
+          }
+          if (blinkSum * 0.5 > 0.55) blinkFactor = 0.55;
+        }
+        const cropQ =
+          face.cvQuality?.quality ??
+          Math.max(0.25, Math.min(1.0, (face.facePx || 80) / 90));
+        const q = cropQ * Math.max(0.35, Math.cos(yawRad)) * blinkFactor;
+
+        if (tr.deepDescriptor) {
+          const unitDist = euclideanDistance(
+            l2Normalize(tr.deepDescriptor),
+            l2Normalize(arr)
+          );
+          if (unitDist !== null && unitDist > 0.58) {
             tr.deepDescriptor = arr;
             tr.deepQualitySum = q;
+            tr.personScoreEma = Object.create(null);
+            tr.lockedPerson = null;
+            tr.lockedScore = 0;
+          } else {
+            const prevW = Math.min(4.0, tr.deepQualitySum || 1.0);
+            tr.deepDescriptor = averageFeatureVectors(
+              [tr.deepDescriptor, arr],
+              true,
+              [prevW, q]
+            );
+            tr.deepQualitySum = Math.min(5.0, prevW + q);
           }
-          tr.lastDeepMs = now;
+        } else {
+          tr.deepDescriptor = arr;
+          tr.deepQualitySum = q;
         }
-      }
-
-      if (job.needExpr) {
-        const expr = await faceApi.nets.faceExpressionNet.predictExpressions(deepCropCanvas);
-        if (expr && typeof expr.happy === "number") {
-          tr.cnnEmotionScores = {
-            neutral: expr.neutral || 0,
-            happy: expr.happy || 0,
-            sad: expr.sad || 0,
-            angry: expr.angry || 0,
-            fearful: expr.fearful || 0,
-            disgusted: expr.disgusted || 0,
-            surprised: expr.surprised || 0,
-          };
-          tr.lastExprMs = now;
-        }
+        tr.lastDeepMs = now;
       }
     } catch (err) {
-      console.warn("Neural face inference error:", err);
+      console.warn("Deep ResNet inference error:", err);
     }
 
-    if (!isVideo && rawFaces.length > 12 && j > 0 && j % 12 === 0) {
+    if (!isVideo && deepJobs.length > 12 && j > 0 && j % 12 === 0) {
       await new Promise((r) => setTimeout(r, 0));
     }
   }
 
-  // 5) Instant FACS + Hybrid Emotion Fusion for ALL faces on every frame
+  // 4b) Run EmotionCNN on dedicated 128x128 unclipped crops (+ Horizontal-Flip TTA on images)
+  for (let j = 0; j < exprJobs.length; j++) {
+    const job = exprJobs[j];
+    const face = rawFaces[job.idx];
+    const tr = faceTracks[job.idx];
+
+    try {
+      extractExpressionCrop(
+        sourceElement,
+        face.bbox,
+        face.rEye,
+        face.lEye,
+        width,
+        height,
+        face.pose?.yawDeg || 0
+      );
+
+      if (face.cvQuality?.isPoorLighting) {
+        normalizeFacePhotometry(exprCropCtx, 128, 128, face.cvQuality);
+      }
+
+      const expr = await faceApi.nets.faceExpressionNet.predictExpressions(exprCropCanvas);
+      if (expr && typeof expr.happy === "number") {
+        let scores = {
+          neutral: expr.neutral || 0,
+          happy: expr.happy || 0,
+          sad: expr.sad || 0,
+          angry: expr.angry || 0,
+          fearful: expr.fearful || 0,
+          disgusted: expr.disgusted || 0,
+          surprised: expr.surprised || 0,
+        };
+
+        if (!isVideo) {
+          const exprFlip = await faceApi.nets.faceExpressionNet.predictExpressions(
+            getFlippedExprCropCanvas()
+          );
+          if (exprFlip && typeof exprFlip.happy === "number") {
+            for (const k of EMOTION_KEYS) {
+              scores[k] = (scores[k] + (exprFlip[k] || 0)) * 0.5;
+            }
+          }
+        }
+
+        tr.cnnEmotionScores = scores;
+        tr.lastExprMs = now;
+      }
+    } catch (err) {
+      console.warn("ExpressionCNN inference error:", err);
+    }
+
+    if (!isVideo && exprJobs.length > 10 && j > 0 && j % 10 === 9) {
+      await new Promise((r) => setTimeout(r, 0));
+    }
+  }
+
+  // 5) Instant FACS + 3D Geometric AU + Online Baseline + Scale-Aware Hybrid Emotion Fusion
   for (let i = 0; i < rawFaces.length; i++) {
     const face = rawFaces[i];
     const tr = faceTracks[i];
     face.deepDescriptor = tr.deepDescriptor;
 
-    const facsScores = computeFacsEmotionScores(face.blendshapes, face.maskInfo.isMasked);
+    const effectiveMasked = Boolean(face.maskInfo.isMasked && maskModeCheckbox.checked);
+    let facsScores = null;
+    let geomScores = null;
+
+    if (face.landmarks || face.blendshapes?.length) {
+      facsScores = computeFacsEmotionScores(
+        face.blendshapes,
+        effectiveMasked,
+        face.facePx
+      );
+      const geomAU = face.landmarks
+        ? extractGeometricActionUnits(face.landmarks, width, height)
+        : null;
+      if (isVideo && geomAU) {
+        updateTrackGeometricBaseline(tr, geomAU, facsScores);
+      }
+      geomScores = geomAU
+        ? computeGeometricEmotionScores(
+            geomAU,
+            isVideo ? tr.baselineGeom : null,
+            effectiveMasked
+          )
+        : null;
+      if (isVideo && (facsScores || geomScores)) {
+        tr.cachedUpgradeFacs = facsScores;
+        tr.cachedUpgradeGeom = geomScores;
+        tr.lastMeshUpgradeMs = now;
+      }
+    } else if (isVideo && tr.cachedUpgradeFacs && now - tr.lastMeshUpgradeMs <= 2200) {
+      facsScores = tr.cachedUpgradeFacs;
+      geomScores = tr.cachedUpgradeGeom;
+    }
+
     face.emotion = fuseAndBuildEmotion(
       facsScores,
       tr.cnnEmotionScores,
       tr.smoothedEmotionScores,
-      face.maskInfo.isMasked,
-      isVideo
+      effectiveMasked,
+      isVideo,
+      geomScores,
+      face.facePx
     );
     tr.smoothedEmotionScores = face.emotion.smoothedRaw;
   }
 
-  // Coast briefly (up to 220ms) for active video tracks missed in a single frame
+  // Coast briefly (up to 350ms) with velocity projection for active tracks missed in a single frame
   if (isVideo) {
     for (let t = 0; t < tracks.length; t++) {
       if (usedTracks.has(t)) continue;
       const tr = tracks[t];
-      if (now - tr.lastSeen < 220 && tr.lastFaceSnapshot && rawFaces.length < maxFaces) {
+      if (now - tr.lastSeen < 350 && tr.lastFaceSnapshot && rawFaces.length < maxFaces) {
         const snap = tr.lastFaceSnapshot;
+        const coastDt = Math.min(0.35, Math.max(0, (now - tr.lastSeen) / 1000));
+        const shiftX = (tr.vx || 0) * coastDt * 0.5;
+        const shiftY = (tr.vy || 0) * coastDt * 0.5;
+        const coastedBox = {
+          xMin: Math.max(0, Math.min(1, snap.bbox.xMin + shiftX)),
+          yMin: Math.max(0, Math.min(1, snap.bbox.yMin + shiftY)),
+          xMax: Math.max(0, Math.min(1, snap.bbox.xMax + shiftX)),
+          yMax: Math.max(0, Math.min(1, snap.bbox.yMax + shiftY)),
+        };
         const overlapsLive = rawFaces.some((live) =>
-          isDuplicateFace(live.bbox, live.rEye, live.lEye, snap.bbox, snap.rEye, snap.lEye)
+          isDuplicateFace(live.bbox, live.rEye, live.lEye, coastedBox, snap.rEye, snap.lEye)
         );
         if (!overlapsLive) {
           rawFaces.push({
             ...snap,
+            bbox: coastedBox,
             landmarks: null,
             landmarks68: null,
             keypoints: null,
@@ -3115,7 +4566,7 @@ async function createExternalCameraSlot(rawUrl, preferredLabel = "", mode = "aut
 
   const labelEl = document.createElement("span");
   labelEl.className = "camera-tile-label";
-  labelEl.textContent = `🌐 ${label}`;
+  labelEl.textContent = `IP: ${label}`;
 
   const actionsEl = document.createElement("div");
   actionsEl.className = "camera-tile-actions";
@@ -3495,15 +4946,31 @@ imageUpload.addEventListener("change", async (e) => {
       canvasElement.height = uploadedImage.naturalHeight;
     }
 
-    imageDetections = await runHybridDetection(
-      uploadedImage,
-      false,
-      performance.now(),
-      null
-    );
-    currentDetections = imageDetections;
-    renderDetections(currentDetections, false);
-    URL.revokeObjectURL(url);
+    if (!ssdNetReady && deepNetLoadPromise) {
+      statusBadge.textContent = "AIモデル待機・大人数スキャン中...";
+      await Promise.race([
+        deepNetLoadPromise,
+        new Promise((r) => setTimeout(r, 8000)),
+      ]);
+    }
+
+    const prevStatusText = statusBadge.textContent;
+    statusBadge.textContent = "大人数AIスキャン中...";
+    try {
+      imageDetections = await runHybridDetection(
+        uploadedImage,
+        false,
+        performance.now(),
+        null
+      );
+      currentDetections = imageDetections;
+      renderDetections(currentDetections, false);
+    } finally {
+      if (statusBadge.textContent === "大人数AIスキャン中...") {
+        statusBadge.textContent = prevStatusText;
+      }
+      URL.revokeObjectURL(url);
+    }
   };
   uploadedImage.src = url;
 });
@@ -3714,12 +5181,12 @@ function renderDetectionsToCanvas(
     const poseShort = isProfileView ? ` ${face.pose.poseLabel}` : "";
     if (isDenseCrowd) {
       const shortName = rec.matched ? `#${idx + 1} ${rec.name}` : `#${idx + 1}`;
-      topPills = [{ text: isMasked ? `${shortName} 😷` : shortName, bg: boxColor }];
+      topPills = [{ text: isMasked ? `${shortName} [M]` : shortName, bg: boxColor }];
     } else if (isMediumGroup) {
       const medName = rec.matched
         ? `#${idx + 1} ${rec.name} (${rec.similarity}%)`
         : `#${idx + 1} ${rec.name}`;
-      topPills = [{ text: `${medName}${isMasked ? " 😷" : ""}${isProfileView ? " 横顔" : ""}`, bg: boxColor }];
+      topPills = [{ text: `${medName}${isMasked ? " [マスク]" : ""}${isProfileView ? " 横顔" : ""}`, bg: boxColor }];
     } else {
       const fullName = rec.matched
         ? `#${idx + 1} ${rec.name} (${rec.similarity}%)`
@@ -3738,15 +5205,13 @@ function renderDetectionsToCanvas(
     if ((!toggleEmotion || toggleEmotion.checked) && face.emotion) {
       let emoText;
       if (face.emotion.key === "unknown") {
-        emoText = isDenseCrowd || isMediumGroup
-          ? face.emotion.emoji
-          : `${face.emotion.emoji} ${face.emotion.labelJa}`;
+        emoText = face.emotion.labelJa;
       } else if (isDenseCrowd) {
-        emoText = `${face.emotion.emoji} ${face.emotion.confidence}%`;
+        emoText = `${face.emotion.labelJa} ${face.emotion.confidence}%`;
       } else if (isMediumGroup) {
-        emoText = `${face.emotion.emoji} ${face.emotion.labelJa} ${face.emotion.confidence}%`;
+        emoText = `${face.emotion.labelJa} ${face.emotion.confidence}%`;
       } else {
-        emoText = `${face.emotion.emoji} ${face.emotion.labelJa} (${face.emotion.labelEn}) ${face.emotion.confidence}%`;
+        emoText = `${face.emotion.labelJa} (${face.emotion.labelEn}) ${face.emotion.confidence}%`;
       }
 
       const emoTopY =
@@ -3968,7 +5433,7 @@ function updateTelemetryUI(faces, force = false) {
         : `<span style="color:#94a3b8;">${escapeHtml(f.recognition?.name || "不明")}</span>`;
 
       const emoTag = f.emotion
-        ? `<span style="color:${f.emotion.color};font-weight:700;">${f.emotion.emoji} ${escapeHtml(f.emotion.labelJa)}${f.emotion.confidence ? ` ${f.emotion.confidence}%` : ""}</span>`
+        ? `<span style="color:${f.emotion.color};font-weight:700;">${escapeHtml(f.emotion.labelJa)}${f.emotion.confidence ? ` ${f.emotion.confidence}%` : ""}</span>`
         : "";
 
       const poseLabel = f.pose?.poseLabel || "正面";
@@ -3979,6 +5444,9 @@ function updateTelemetryUI(faces, force = false) {
             ? "478Mesh"
             : "Blaze";
       const poseTag = `<span style="color:${f.pose?.isProfile ? "#38bdf8" : "#94a3b8"};font-size:0.74rem;">[${escapeHtml(poseLabel)}・${engineTag}]</span>`;
+      const qualityTag = f.cvQuality
+        ? `<span style="color:#64748b;font-size:0.71rem;">[画質 ${Math.round(f.cvQuality.quality * 100)}%]</span>`
+        : "";
 
       const candidates =
         faces.length <= 10 && (f.allScores || []).length > 0
@@ -3990,7 +5458,7 @@ function updateTelemetryUI(faces, force = false) {
 
       const selectedCls = idx === selectedIdx ? " selected" : "";
       return `<div class="telemetry-face-item${selectedCls}" data-face-idx="${idx}" title="クリックして顔 #${idx + 1} の感情詳細を表示">
-        <strong>#${idx + 1}:</strong> ${recStr} ${maskBadge} ${poseTag} ${emoTag}
+        <strong>#${idx + 1}:</strong> ${recStr} ${maskBadge} ${poseTag} ${qualityTag} ${emoTag}
         ${candidates}
       </div>`;
     })
@@ -4003,21 +5471,27 @@ function updateTelemetryUI(faces, force = false) {
     let crowdSummaryHtml = "";
     if (faces.length > 1) {
       const counts = Object.create(null);
+      let analyzedCount = 0;
       for (const f of faces) {
         const k = f.emotion?.key;
         if (k && k !== "unknown") {
           counts[k] = (counts[k] || 0) + 1;
+          analyzedCount++;
         }
       }
       const chips = EMOTION_KEYS.filter((k) => counts[k] > 0)
         .sort((a, b) => counts[b] - counts[a])
         .map((k) => {
           const def = EMOTION_DEFS[k];
-          return `<span class="crowd-emo-chip" style="border-color:${def.color}55;">${def.emoji} ${def.labelJa} <strong>${counts[k]}人</strong></span>`;
+          return `<span class="crowd-emo-chip" style="border-color:${def.color}55;"><span class="emotion-swatch" style="background:${def.color};margin-right:4px;"></span>${def.labelJa} <strong>${counts[k]}人</strong></span>`;
         })
         .join("");
       if (chips) {
-        crowdSummaryHtml = `<div class="crowd-emotion-summary"><span>全体感情 (${faces.length}人):</span>${chips}</div>`;
+        const countLabel =
+          analyzedCount < faces.length
+            ? `${analyzedCount}/${faces.length}人`
+            : `${faces.length}人`;
+        crowdSummaryHtml = `<div class="crowd-emotion-summary"><span>全体感情 (${countLabel}):</span>${chips}</div>`;
       }
     }
 
@@ -4027,7 +5501,7 @@ function updateTelemetryUI(faces, force = false) {
         .map(
           (item, i) => `
           <div class="emotion-row${i === 0 ? " active" : ""}">
-            <span class="emotion-name">${item.emoji} ${item.labelJa} (${item.labelEn})</span>
+            <span class="emotion-name"><span class="emotion-swatch" style="background:${item.color};margin-right:5px;"></span>${item.labelJa} (${item.labelEn})</span>
             <div class="emotion-bar-track">
               <div class="emotion-bar-fill" style="width:${item.pct}%;background:${item.color};"></div>
             </div>
@@ -4040,7 +5514,7 @@ function updateTelemetryUI(faces, force = false) {
         ${crowdSummaryHtml}
         <div class="emotion-hero">
           <div class="emotion-hero-left">
-            <span class="emotion-emoji">${emo.emoji}</span>
+            <span class="emotion-swatch" style="background:${emo.color};"></span>
             <div>
               <div class="emotion-title">顔 #${selectedIdx + 1}: ${escapeHtml(emo.labelJa)} (${escapeHtml(emo.labelEn)})</div>
               <div class="emotion-sub">${escapeHtml(emo.modeLabel)}</div>
@@ -4101,16 +5575,7 @@ targetFaceSelect.addEventListener("change", () => {
 });
 
 crowdTileCheckbox.addEventListener("change", async () => {
-  if (activeCameras.length === 0 && !uploadedImage.hidden && uploadedImage.naturalWidth > 0) {
-    imageDetections = await runHybridDetection(
-      uploadedImage,
-      false,
-      performance.now(),
-      null
-    );
-    currentDetections = imageDetections;
-    renderDetections(currentDetections, false);
-  }
+  await rescanUploadedImageIfVisible();
 });
 
 // ============================================================================
@@ -4156,6 +5621,8 @@ async function captureCurrentFaceSample() {
       ? face.deepDescriptor.map((v) => Number(v.toFixed(5)))
       : null;
     let flippedDeepDesc = null;
+    let sampleCvQuality = face.cvQuality || null;
+    let sampleLbpDesc = face.lbpDescriptor || null;
 
     if (face.rEye && face.lEye && width && height) {
       alignFaceToCanvas(
@@ -4167,12 +5634,15 @@ async function captureCurrentFaceSample() {
         face.bbox,
         face.pose?.yawDeg || 0
       );
+      const alignedSamplePixels = alignedCtx.getImageData(0, 0, 96, 96);
+      sampleCvQuality = assessFaceCropQuality(alignedSamplePixels, face.pose, face.facePx);
+      sampleLbpDesc = extractUniformLbpDescriptor(alignedSamplePixels);
       thumbDataUrl = alignedCanvas.toDataURL("image/jpeg", 0.78);
 
       if (deepNetReady) {
         try {
-          if (face.facePx > 0 && face.facePx < 75) {
-            enhanceSmallFaceCrop(deepCropCtx, 150, 150);
+          if (sampleCvQuality.isPoorLighting || (face.facePx > 0 && face.facePx < 85)) {
+            normalizeFacePhotometry(deepCropCtx, 150, 150, sampleCvQuality);
           }
           const rawDesc = await faceApi.computeFaceDescriptor(deepCropCanvas);
           if (rawDesc) {
@@ -4210,7 +5680,6 @@ async function captureCurrentFaceSample() {
               key: face.emotion.key,
               labelJa: face.emotion.labelJa,
               labelEn: face.emotion.labelEn,
-              emoji: face.emotion.emoji,
               confidence: face.emotion.confidence,
             }
           : null,
@@ -4220,6 +5689,8 @@ async function captureCurrentFaceSample() {
       deepDescriptor: deepDesc || null,
       flippedDeepDescriptor: flippedDeepDesc || null,
       periocularDescriptor: face.periocularDescriptor || null,
+      lbpDescriptor: sampleLbpDesc || null,
+      cvQuality: sampleCvQuality ? Math.round(sampleCvQuality.quality * 100) : null,
       upperAppearance: face.upperAppearance,
       fullAppearance: face.fullAppearance,
       boneRatios: face.boneRatios,
@@ -4305,7 +5776,7 @@ function renderDatasetList() {
           }
           <div>
             <strong>${escapeHtml(s.person)}</strong>
-            <span class="meta"> • ${s.isMasked ? "😷 マスク着用" : "🙂 マスクなし"}${s.emotion ? ` • ${s.emotion.emoji} ${escapeHtml(s.emotion.labelJa)}` : ""}</span>
+            <span class="meta"> • ${s.isMasked ? "マスク着用" : "マスクなし"}${s.emotion ? ` • ${escapeHtml(s.emotion.labelJa)}` : ""}</span>
             <div class="meta">${s.deepDescriptor ? "128D-ResNet + HOG" : "高精度HOG"} • ${new Date(s.timestamp).toLocaleTimeString("ja-JP")}</div>
           </div>
         </div>
@@ -4730,7 +6201,7 @@ function updateLectureDashboard() {
     const mode = lecturePieMode ? lecturePieMode.value : "sentiment";
     if (mode === "emotions") {
       doughnutChart.data.labels = EMOTION_KEYS.map(
-        (k) => `${EMOTION_DEFS[k].emoji} ${EMOTION_DEFS[k].labelJa}`
+        (k) => `${EMOTION_DEFS[k].labelJa} (${EMOTION_DEFS[k].labelEn})`
       );
       doughnutChart.data.datasets[0].data = EMOTION_KEYS.map((k) =>
         Math.round((summary.avgEmotions[k] || 0) * 100)

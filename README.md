@@ -22,7 +22,7 @@ Real-time **multi-camera & external-camera** face recognition, mask-aware perioc
      node server.js
      ```
 3. Open `http://localhost:3000` in Chrome or Edge.
-4. Click **カメラ起動** / **+ カメラ追加** for local/USB cameras, or click **🌐 外部IPカメラ** to connect an IP/MJPEG/JPEG camera URL.
+4. Click **カメラ起動** / **+ カメラ追加** for local/USB cameras, or click **外部IPカメラ** to connect an IP/MJPEG/JPEG camera URL.
 
 ## Project Structure
 

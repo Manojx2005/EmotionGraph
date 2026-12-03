@@ -11,67 +11,73 @@
 <body>
   <header class="app-header">
     <div>
-      <h1>EmotionGraph — AI顔認識・感情解析システム</h1>
-      <p class="subtitle">50〜100人同時対応 • 478点 3Dランドマーク • SSD横顔・多角度対応 • 128D ResNet特徴量 • 7感情AI解析 • マルチ/外部カメラ対応</p>
+      <h1 data-i18n="appTitle">EmotionGraph — AI顔認識・感情解析システム</h1>
+      <p class="subtitle" data-i18n="appSubtitle">50〜100人同時対応 • 478点 3Dランドマーク • SSD横顔・多角度対応 • 128D ResNet特徴量 • 7感情AI解析 • マルチ/外部カメラ対応</p>
     </div>
-    <div id="status-badge" class="badge loading">AIモデルを読み込み中...</div>
+    <div class="header-actions">
+      <div id="lang-toggle" class="lang-toggle" role="group" aria-label="Language switch">
+        <button type="button" class="lang-btn active" data-lang="ja" aria-pressed="true">日本語</button>
+        <button type="button" class="lang-btn" data-lang="en" aria-pressed="false">EN</button>
+      </div>
+      <div id="status-badge" class="badge loading" data-i18n="statusLoading">AIモデルを読み込み中...</div>
+    </div>
   </header>
 
   <main class="main-grid">
     <!-- Left Column: Live Camera / Image Feed & Mesh Canvas -->
     <section class="card viewport-card">
       <div class="toolbar">
-        <button id="webcam-btn" class="btn primary" disabled>カメラ起動</button>
-        <label class="inline-select" title="起動するカメラデバイスを選択します">
-          カメラ:
+        <button id="webcam-btn" class="btn primary" disabled data-i18n="btnStartCamera">カメラ起動</button>
+        <label class="inline-select" title="起動するカメラデバイスを選択します" data-i18n-title="cameraSelectTitle">
+          <span data-i18n="cameraLabel">カメラ:</span>
           <select id="camera-select">
-            <option value="">既定のカメラ</option>
+            <option value="" data-i18n="cameraDefaultOption">既定のカメラ</option>
           </select>
         </label>
-        <button id="refresh-cameras-btn" class="btn secondary small" title="接続カメラを再スキャン">↻</button>
-        <button id="add-camera-btn" class="btn secondary" disabled title="別の接続カメラを同時に追加表示します（最大4台）">+ カメラ追加</button>
-        <button id="external-cam-toggle-btn" class="btn secondary" disabled title="IPカメラ・スマホカメラ(MJPEG/JPEG URL)などの外部ネットワークカメラを追加します">外部IPカメラ</button>
+        <button id="refresh-cameras-btn" class="btn secondary small" title="接続カメラを再スキャン" data-i18n-title="refreshCamerasTitle">↻</button>
+        <button id="add-camera-btn" class="btn secondary" disabled title="別の接続カメラを同時に追加表示します（最大4台）" data-i18n="btnAddCamera" data-i18n-title="btnAddCameraTitle">+ カメラ追加</button>
+        <button id="external-cam-toggle-btn" class="btn secondary" disabled title="IPカメラ・スマホカメラ(MJPEG/JPEG URL)などの外部ネットワークカメラを追加します" data-i18n="btnExternalIpCamera" data-i18n-title="btnExternalIpCameraTitle">外部IPカメラ</button>
         <label class="btn secondary file-label">
-          画像アップロード
+          <span data-i18n="btnUploadImage">画像アップロード</span>
           <input type="file" id="image-upload" accept="image/*" hidden disabled />
         </label>
 
         <label class="inline-select">
-          最大検出人数:
+          <span data-i18n="maxFacesLabel">最大検出人数:</span>
           <select id="max-faces-select">
-            <option value="10">10人</option>
-            <option value="25">25人</option>
-            <option value="50" selected>50人</option>
-            <option value="75">75人</option>
-            <option value="100">100人</option>
-            <option value="150">150人</option>
-            <option value="200">200人</option>
+            <option value="10" data-i18n="facesOption10">10人</option>
+            <option value="25" data-i18n="facesOption25">25人</option>
+            <option value="50" selected data-i18n="facesOption50">50人</option>
+            <option value="75" data-i18n="facesOption75">75人</option>
+            <option value="100" data-i18n="facesOption100">100人</option>
+            <option value="150" data-i18n="facesOption150">150人</option>
+            <option value="200" data-i18n="facesOption200">200人</option>
           </select>
         </label>
 
-        <label class="toggle-label" title="同一フレーム内の複数の人に同じ登録名が重複して割り当てられるのを防ぎます">
+        <label class="toggle-label" title="同一フレーム内の複数の人に同じ登録名が重複して割り当てられるのを防ぎます" data-i18n-title="toggleUniqueMatchTitle">
           <input type="checkbox" id="unique-match-mode" checked />
-          1対1 人物ロック
+          <span data-i18n="toggleUniqueMatch">1対1 人物ロック</span>
         </label>
 
-        <label class="toggle-label" title="目・眉・鼻筋など顔上部の特徴を重視し、マスク着用時でも正確に本人を認識します">
+        <label class="toggle-label" title="目・眉・鼻筋など顔上部の特徴を重視し、マスク着用時でも正確に本人を認識します" data-i18n-title="toggleMaskModeTitle">
           <input type="checkbox" id="mask-mode" checked />
-          マスク対応モード
+          <span data-i18n="toggleMaskMode">マスク対応モード</span>
         </label>
 
         <label class="toggle-label">
           <input type="checkbox" id="toggle-mesh" checked />
-          メッシュ表示
+          <span data-i18n="toggleMesh">メッシュ表示</span>
         </label>
 
-        <label class="toggle-label" title="7種類の感情（喜び・驚き・怒り・悲しみ・恐れ・嫌悪・平常）をリアルタイム検出して表示します">
+        <label class="toggle-label" title="7種類の感情（喜び・驚き・怒り・悲しみ・恐れ・嫌悪・平常）をリアルタイム検出して表示します" data-i18n-title="toggleEmotionTitle">
           <input type="checkbox" id="toggle-emotion" checked />
-          感情表示
+          <span data-i18n="toggleEmotion">感情表示</span>
         </label>
 
-        <label class="toggle-label" title="集合写真や広い教室など、50人以上の小さく写る顔を分割タイル走査で高精細に検出します（大人数検出のため既定で有効。近距離で最大FPSが必要な場合はオフにできます）">
+        <label class="toggle-label" title="集合写真や広い教室など、50人以上の小さく写る顔を分割タイル走査で高精細に検出します（大人数検出のため既定で有効。近距離で最大FPSが必要な場合はオフにできます）" data-i18n-title="toggleCrowdTileTitle">
           <input type="checkbox" id="crowd-tile-mode" checked />
-          広角・大人数タイル検出
+          <span data-i18n="toggleCrowdTile">広角・大人数タイル検出</span>
         </label>
       </div>
 
@@ -83,6 +89,7 @@
             id="external-cam-url"
             class="ext-cam-url"
             placeholder="http://192.168.1.100:8080/video (MJPEG) または .../shot.jpg (JPEG)"
+            data-i18n-placeholder="extCamUrlPlaceholder"
             autocomplete="off"
           />
           <input
@@ -90,17 +97,18 @@
             id="external-cam-name"
             class="ext-cam-name"
             placeholder="カメラ名 (例: 教室後方)"
+            data-i18n-placeholder="extCamNamePlaceholder"
             autocomplete="off"
           />
-          <select id="external-cam-type" class="ext-cam-type" title="配信形式">
-            <option value="auto" selected>自動判別</option>
-            <option value="mjpeg">MJPEGストリーム</option>
-            <option value="snapshot">JPEGスナップショット</option>
-            <option value="video">HTTP動画 (MP4/WebM)</option>
+          <select id="external-cam-type" class="ext-cam-type" title="配信形式" data-i18n-title="extCamTypeTitle">
+            <option value="auto" selected data-i18n="extCamTypeAuto">自動判別</option>
+            <option value="mjpeg" data-i18n="extCamTypeMjpeg">MJPEGストリーム</option>
+            <option value="snapshot" data-i18n="extCamTypeSnapshot">JPEGスナップショット</option>
+            <option value="video" data-i18n="extCamTypeVideo">HTTP動画 (MP4/WebM)</option>
           </select>
-          <button id="external-cam-connect-btn" class="btn accent small">接続して追加</button>
+          <button id="external-cam-connect-btn" class="btn accent small" data-i18n="extCamConnectBtn">接続して追加</button>
         </div>
-        <div class="external-cam-hint">
+        <div class="external-cam-hint" data-i18n-html="extCamHintHtml">
           対応外部カメラ: USB/HDMIキャプチャカメラ（上の「カメラ」欄から選択）／ Android IP Webcam (<code>http://IP:8080/video</code>) ／ DroidCam (<code>http://IP:4747/video</code>) ／ ESP32-CAM・LAN IPカメラ（Basic認証 <code>http://user:pass@IP/...</code> 対応）
         </div>
       </div>
@@ -108,7 +116,7 @@
       <!-- Sensitivity Controls -->
       <div class="sensitivity-bar">
         <label for="confidence-slider">
-          検出感度 (<strong id="confidence-val">0.25</strong>)
+          <span data-i18n="confidenceLabel">検出感度</span> (<strong id="confidence-val">0.25</strong>)
         </label>
         <input
           type="range"
@@ -119,7 +127,7 @@
           value="0.25"
         />
         <label for="threshold-slider" style="margin-left: 0.75rem;">
-          一致判定の厳しさ (<strong id="threshold-val">55%</strong>)
+          <span data-i18n="thresholdLabel">一致判定の厳しさ</span> (<strong id="threshold-val">55%</strong>)
         </label>
         <input
           type="range"
@@ -133,19 +141,19 @@
 
       <div class="stage" id="stage">
         <div id="camera-grid" class="camera-grid" hidden></div>
-        <img id="uploaded-image" alt="アップロード画像のプレビュー" hidden />
+        <img id="uploaded-image" alt="アップロード画像のプレビュー" data-i18n-alt="uploadedImageAlt" hidden />
         <canvas id="output-canvas"></canvas>
         <div id="placeholder" class="placeholder">
-          <p><strong>「カメラ起動」</strong>（または<strong>「+ カメラ追加」</strong>で最大4台のマルチカメラ同時監視）か<strong>「画像アップロード」</strong>をクリックしてください。<br/>50人以上の集合写真・教室カメラにも対応。画面上の顔をクリックすると詳細感情を確認できます！</p>
+          <p data-i18n-html="stagePlaceholderHtml"><strong>「カメラ起動」</strong>（または<strong>「+ カメラ追加」</strong>で最大4台のマルチカメラ同時監視）か<strong>「画像アップロード」</strong>をクリックしてください。<br/>50人以上の集合写真・教室カメラにも対応。画面上の顔をクリックすると詳細感情を確認できます！</p>
         </div>
       </div>
 
       <div class="metrics-bar">
-        <span>稼働カメラ: <strong id="active-cameras-count">0</strong>台</span>
-        <span>検出人数: <strong id="face-count">0</strong></span>
-        <span>エンジン: <strong id="detector-source">MediaPipe + ResNet-128D</strong></span>
-        <span>登録人数: <strong id="registered-people-count">0</strong></span>
-        <span>FPS: <strong id="fps-counter">0</strong></span>
+        <span><span data-i18n="metricActiveCameras">稼働カメラ:</span> <strong id="active-cameras-count">0</strong><span data-i18n="metricCameraUnit">台</span></span>
+        <span><span data-i18n="metricFaceCount">検出人数:</span> <strong id="face-count">0</strong></span>
+        <span><span data-i18n="metricEngine">エンジン:</span> <strong id="detector-source">MediaPipe + ResNet-128D</strong></span>
+        <span><span data-i18n="metricRegisteredPeople">登録人数:</span> <strong id="registered-people-count">0</strong></span>
+        <span><span data-i18n="metricFps">FPS:</span> <strong id="fps-counter">0</strong></span>
       </div>
     </section>
 
@@ -153,42 +161,42 @@
     <section class="side-panel">
       <!-- Data Input Card -->
       <div class="card">
-        <h2>1. 顔データの登録・キャプチャ</h2>
+        <h2 data-i18n="section1Title">1. 顔データの登録・キャプチャ</h2>
         <div class="form-row-2">
           <div class="form-group">
-            <label for="person-name">名前 / ID</label>
-            <input type="text" id="person-name" placeholder="例: 山田 太郎 / Manoj" autocomplete="off" />
+            <label for="person-name" data-i18n="personNameLabel">名前 / ID</label>
+            <input type="text" id="person-name" placeholder="例: 山田 太郎 / Manoj" data-i18n-placeholder="personNamePlaceholder" autocomplete="off" />
           </div>
           <div class="form-group">
-            <label for="target-face-select">フレーム内の対象の顔</label>
+            <label for="target-face-select" data-i18n="targetFaceLabel">フレーム内の対象の顔</label>
             <select id="target-face-select">
-              <option value="0">顔 #1 (左端)</option>
-              <option value="all">検出された全員</option>
+              <option value="0" data-i18n="targetFaceFirstOption">顔 #1 (左端)</option>
+              <option value="all" data-i18n="targetFaceAllOption">検出された全員</option>
             </select>
           </div>
         </div>
         <div class="form-group">
-          <label for="sample-note">顔の向き・マスク状態</label>
+          <label for="sample-note" data-i18n="sampleNoteLabel">顔の向き・マスク状態</label>
           <select id="sample-note">
-            <option value="neutral">マスクなし・正面（通常）</option>
-            <option value="masked_front">マスク着用・正面</option>
-            <option value="smile">笑顔・表情あり</option>
-            <option value="left_turn">やや左向き</option>
-            <option value="right_turn">やや右向き</option>
-            <option value="left_profile">横顔（左向き）</option>
-            <option value="right_profile">横顔（右向き）</option>
+            <option value="neutral" data-i18n="noteNeutral">マスクなし・正面（通常）</option>
+            <option value="masked_front" data-i18n="noteMaskedFront">マスク着用・正面</option>
+            <option value="smile" data-i18n="noteSmile">笑顔・表情あり</option>
+            <option value="left_turn" data-i18n="noteLeftTurn">やや左向き</option>
+            <option value="right_turn" data-i18n="noteRightTurn">やや右向き</option>
+            <option value="left_profile" data-i18n="noteLeftProfile">横顔（左向き）</option>
+            <option value="right_profile" data-i18n="noteRightProfile">横顔（右向き）</option>
           </select>
         </div>
         <div class="button-row">
-          <button id="capture-btn" class="btn accent" disabled>1枚キャプチャ (Space)</button>
-          <button id="burst-btn" class="btn primary" disabled title="推奨：約2秒間で5枚のサンプルを自動撮影し、認識精度を高めます">5連写登録（推奨）</button>
+          <button id="capture-btn" class="btn accent" disabled data-i18n="btnCaptureSingle">1枚キャプチャ (Space)</button>
+          <button id="burst-btn" class="btn primary" disabled title="推奨：約2秒間で5枚のサンプルを自動撮影し、認識精度を高めます" data-i18n="btnBurstRegister" data-i18n-title="btnBurstTitle">5連写登録（推奨）</button>
         </div>
       </div>
 
       <!-- Live Recognition & Telemetry -->
       <div class="card">
-        <h2>2. リアルタイム本人照合・感情解析</h2>
-        <div class="telemetry-summary" id="telemetry-summary">
+        <h2 data-i18n="section2Title">2. リアルタイム本人照合・感情解析</h2>
+        <div class="telemetry-summary" id="telemetry-summary" data-i18n="telemetryIdle">
           まだ顔が検出されていません。
         </div>
         <div id="emotion-panel" class="emotion-panel"></div>
@@ -198,14 +206,14 @@
       <!-- Captured Dataset List -->
       <div class="card">
         <div class="card-header-row">
-          <h2>3. 登録済み顔データ (<span id="sample-count">0</span>件)</h2>
+          <h2><span data-i18n="section3TitlePrefix">3. 登録済み顔データ (</span><span id="sample-count">0</span><span data-i18n="section3TitleSuffix">件)</span></h2>
           <div class="button-row compact">
-            <button id="export-btn" class="btn primary small" disabled>JSON保存</button>
-            <button id="clear-btn" class="btn danger small" disabled>全削除</button>
+            <button id="export-btn" class="btn primary small" disabled data-i18n="btnExportJson">JSON保存</button>
+            <button id="clear-btn" class="btn danger small" disabled data-i18n="btnClearAll">全削除</button>
           </div>
         </div>
         <ul id="dataset-list" class="dataset-list">
-          <li class="empty-item">登録データがありません。名前を入力して「5連写登録（推奨）」をクリックしてください。</li>
+          <li class="empty-item" data-i18n="datasetEmpty">登録データがありません。名前を入力して「5連写登録（推奨）」をクリックしてください。</li>
         </ul>
       </div>
     </section>
@@ -216,10 +224,10 @@
     <div class="card lecture-card">
       <div class="lecture-header">
         <div>
-          <h2>4. 講義評価・感情アナリティクス（良い・悪い% &amp; 時間推移グラフ）</h2>
-          <p class="subtitle">講義中の受講者の感情データを一定間隔で記録し、講義の盛り上がり度・満足度（%）をリアルタイム可視化します</p>
+          <h2 data-i18n="section4Title">4. 講義評価・感情アナリティクス（良い・悪い% &amp; 時間推移グラフ）</h2>
+          <p class="subtitle" data-i18n="section4Subtitle">講義中の受講者の感情データを一定間隔で記録し、講義の盛り上がり度・満足度（%）をリアルタイム可視化します</p>
         </div>
-        <div id="lecture-status-badge" class="badge idle">待機中</div>
+        <div id="lecture-status-badge" class="badge idle" data-i18n="lectureStatusIdle">待機中</div>
       </div>
 
       <div class="lecture-controls">
@@ -228,51 +236,52 @@
           id="lecture-title-input"
           class="lecture-title-input"
           placeholder="講義タイトル (例: 第1回 AI基礎講義)"
+          data-i18n-placeholder="lectureTitlePlaceholder"
           autocomplete="off"
         />
         <label class="inline-select">
-          記録間隔:
+          <span data-i18n="lectureIntervalLabel">記録間隔:</span>
           <select id="lecture-interval-select">
-            <option value="1">1秒ごと</option>
-            <option value="2" selected>2秒ごと</option>
-            <option value="5">5秒ごと</option>
-            <option value="10">10秒ごと</option>
+            <option value="1" data-i18n="interval1s">1秒ごと</option>
+            <option value="2" selected data-i18n="interval2s">2秒ごと</option>
+            <option value="5" data-i18n="interval5s">5秒ごと</option>
+            <option value="10" data-i18n="interval10s">10秒ごと</option>
           </select>
         </label>
-        <button id="lecture-toggle-btn" class="btn accent">講義記録を開始</button>
-        <button id="lecture-snap-btn" class="btn secondary" title="現在の検出フレームから感情データを1点だけ記録します（画像アップロード時にも利用可）">今すぐ1点記録</button>
-        <button id="lecture-export-csv-btn" class="btn primary small" disabled>CSV保存</button>
-        <button id="lecture-export-json-btn" class="btn primary small" disabled>JSON保存</button>
-        <button id="lecture-reset-btn" class="btn danger small" disabled>リセット</button>
+        <button id="lecture-toggle-btn" class="btn accent" data-i18n="btnLectureStart">講義記録を開始</button>
+        <button id="lecture-snap-btn" class="btn secondary" title="現在の検出フレームから感情データを1点だけ記録します（画像アップロード時にも利用可）" data-i18n="btnLectureSnap" data-i18n-title="btnLectureSnapTitle">今すぐ1点記録</button>
+        <button id="lecture-export-csv-btn" class="btn primary small" disabled data-i18n="btnExportCsv">CSV保存</button>
+        <button id="lecture-export-json-btn" class="btn primary small" disabled data-i18n="btnExportJson">JSON保存</button>
+        <button id="lecture-reset-btn" class="btn danger small" disabled data-i18n="btnReset">リセット</button>
       </div>
 
       <!-- KPI Cards: Lecture Score & Good / Neutral / Bad Percentages -->
       <div class="lecture-kpi-grid">
         <div class="kpi-card score-card">
-          <div class="kpi-label">総合講義評価スコア</div>
+          <div class="kpi-label" data-i18n="kpiScoreLabel">総合講義評価スコア</div>
           <div class="kpi-value-row">
             <span id="lecture-score-val" class="kpi-big">--%</span>
-            <span id="lecture-verdict-badge" class="verdict-pill">データなし</span>
+            <span id="lecture-verdict-badge" class="verdict-pill" data-i18n="kpiVerdictNone">データなし</span>
           </div>
           <div id="lecture-meta-info" class="kpi-sub">サンプル数: 0件 • 平均人数: 0人</div>
         </div>
 
         <div class="kpi-card good-card">
-          <div class="kpi-label">良い / ポジティブ (喜び・驚き)</div>
+          <div class="kpi-label" data-i18n="kpiGoodLabel">良い / ポジティブ (喜び・驚き)</div>
           <div id="lecture-good-pct" class="kpi-big good-text">0%</div>
-          <div class="kpi-sub">興味・笑顔・反応あり</div>
+          <div class="kpi-sub" data-i18n="kpiGoodSub">興味・笑顔・反応あり</div>
         </div>
 
         <div class="kpi-card neutral-card">
-          <div class="kpi-label">平常 / 集中 (ニュートラル)</div>
+          <div class="kpi-label" data-i18n="kpiNeutralLabel">平常 / 集中 (ニュートラル)</div>
           <div id="lecture-neutral-pct" class="kpi-big neutral-text">0%</div>
-          <div class="kpi-sub">落ち着いて聴講中</div>
+          <div class="kpi-sub" data-i18n="kpiNeutralSub">落ち着いて聴講中</div>
         </div>
 
         <div class="kpi-card bad-card">
-          <div class="kpi-label">悪い / ネガティブ (悲・怒・恐・嫌)</div>
+          <div class="kpi-label" data-i18n="kpiBadLabel">悪い / ネガティブ (悲・怒・恐・嫌)</div>
           <div id="lecture-bad-pct" class="kpi-big bad-text">0%</div>
-          <div class="kpi-sub">退屈・困惑・不満の兆候</div>
+          <div class="kpi-sub" data-i18n="kpiBadSub">退屈・困惑・不満の兆候</div>
         </div>
       </div>
 
@@ -284,9 +293,9 @@
           <div id="ratio-bar-bad" class="ratio-seg bad" style="width: 0%;"></div>
         </div>
         <div class="ratio-legend">
-          <span><i class="dot good"></i>良い: <strong id="legend-good">0%</strong></span>
-          <span><i class="dot neutral"></i>平常: <strong id="legend-neutral">0%</strong></span>
-          <span><i class="dot bad"></i>悪い: <strong id="legend-bad">0%</strong></span>
+          <span><i class="dot good"></i><span data-i18n="legendGood">良い:</span> <strong id="legend-good">0%</strong></span>
+          <span><i class="dot neutral"></i><span data-i18n="legendNeutral">平常:</span> <strong id="legend-neutral">0%</strong></span>
+          <span><i class="dot bad"></i><span data-i18n="legendBad">悪い:</span> <strong id="legend-bad">0%</strong></span>
         </div>
       </div>
 
@@ -294,7 +303,7 @@
       <div class="lecture-charts-grid">
         <div class="chart-box">
           <div class="chart-box-header">
-            <h3>時間推移グラフ（良い / 平常 / 悪い %）</h3>
+            <h3 data-i18n="chartTimelineTitle">時間推移グラフ（良い / 平常 / 悪い %）</h3>
             <span id="lecture-timer-text" class="chart-hint">経過時間: 00:00</span>
           </div>
           <div class="chart-canvas-wrap">
@@ -304,12 +313,12 @@
 
         <div class="chart-box">
           <div class="chart-box-header">
-            <h3>感情構成比（%）</h3>
+            <h3 data-i18n="chartDoughnutTitle">感情構成比（%）</h3>
             <label class="inline-select">
-              表示:
+              <span data-i18n="chartModeLabel">表示:</span>
               <select id="lecture-pie-mode">
-                <option value="sentiment" selected>良い / 平常 / 悪い (3分類)</option>
-                <option value="emotions">7感情の詳細 (%)</option>
+                <option value="sentiment" selected data-i18n="chartModeSentiment">良い / 平常 / 悪い (3分類)</option>
+                <option value="emotions" data-i18n="chartModeEmotions">7感情の詳細 (%)</option>
               </select>
             </label>
           </div>
@@ -322,11 +331,11 @@
       <!-- Saved Lecture History -->
       <div class="lecture-history-box">
         <div class="card-header-row">
-          <h3>保存済み講義レポート (<span id="lecture-history-count">0</span>件)</h3>
-          <button id="lecture-clear-history-btn" class="btn danger small" disabled>履歴を全削除</button>
+          <h3><span data-i18n="historyTitlePrefix">保存済み講義レポート (</span><span id="lecture-history-count">0</span><span data-i18n="historyTitleSuffix">件)</span></h3>
+          <button id="lecture-clear-history-btn" class="btn danger small" disabled data-i18n="btnClearHistory">履歴を全削除</button>
         </div>
         <ul id="lecture-history-list" class="lecture-history-list">
-          <li class="empty-item">保存された講義データはまだありません。「講義記録を開始」して終了すると自動保存されます。</li>
+          <li class="empty-item" data-i18n="historyEmpty">保存された講義データはまだありません。「講義記録を開始」して終了すると自動保存されます。</li>
         </ul>
       </div>
     </div>

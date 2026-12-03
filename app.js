@@ -4,8 +4,22 @@ import {
   FilesetResolver,
   DrawingUtils,
 } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+import {
+  getLang,
+  setLang,
+  t,
+  applyStaticTranslations,
+  getLocale,
+  getEmotionLabel,
+  getEmotionDisplayPair,
+  getEmotionModeLabel,
+  getPoseLabel,
+  getVerdictLabel,
+  getBlendshapeLabel,
+} from "./i18n.js";
 
 // DOM Elements
+const langToggle = document.getElementById("lang-toggle");
 const statusBadge = document.getElementById("status-badge");
 const webcamBtn = document.getElementById("webcam-btn");
 const cameraSelect = document.getElementById("camera-select");
@@ -83,6 +97,59 @@ const drawingUtils = new DrawingUtils(canvasCtx);
 const MAX_CAMERAS = 4;
 const MAX_NEURAL_PER_VIDEO_FRAME = 2;
 const MAX_EXPR_PER_VIDEO_FRAME = 10;
+
+let currentStatusState = {
+  key: "statusLoading",
+  className: "badge loading",
+  params: {},
+};
+let initErrorDetail = null;
+
+function setStatusBadge(key, className = null, params = {}) {
+  currentStatusState = {
+    key,
+    className: className || currentStatusState.className,
+    params,
+  };
+  if (statusBadge) {
+    statusBadge.textContent = t(key, params);
+    if (className) statusBadge.className = className;
+  }
+}
+
+function getCurrentReadyStatusKey() {
+  if (deepNetReady && expressionNetReady && ssdNetReady) return "statusAllModelsReady";
+  if (deepNetReady && expressionNetReady) return "statusAllModelsReadyNoSsd";
+  if (deepNetReady) return ssdNetReady ? "statusResNetSsdReady" : "statusResNetFacsReady";
+  if (expressionNetReady || ssdNetReady) return "statusHybridFallback";
+  if (faceLandmarker) return "statusHogFacsFallback";
+  return "statusLoading";
+}
+
+function refreshDetectorSourceText() {
+  if (!detectorSourceEl) return;
+  if (deepNetReady && expressionNetReady && ssdNetReady) {
+    detectorSourceEl.textContent = t("detectorAll");
+  } else if (deepNetReady && expressionNetReady) {
+    detectorSourceEl.textContent = t("detectorResNetCnn");
+  } else if (deepNetReady) {
+    detectorSourceEl.textContent = ssdNetReady ? t("detectorResNetSsdFacs") : t("detectorResNetFacs");
+  } else if (expressionNetReady || ssdNetReady) {
+    detectorSourceEl.textContent =
+      `${t("detectorHogPrefix")}${ssdNetReady ? t("detectorSsdPart") : ""}` +
+      `${t("detectorHogPart")}${expressionNetReady ? t("detectorCnnPart") : t("detectorFacsPart")}`;
+  } else if (faceLandmarker) {
+    detectorSourceEl.textContent = t("detectorHogFacs");
+  } else {
+    detectorSourceEl.textContent = t("detectorBase");
+  }
+}
+
+function formatRecognitionName(rec) {
+  if (!rec) return t("recUnknown");
+  if (rec.matched) return rec.name;
+  return rec.unregistered ? t("recUnregistered") : t("recUnknown");
+}
 
 function invalidatePrototypeCache() {
   cachedPrototypes = null;
@@ -228,8 +295,7 @@ async function initModels() {
       faceDetector = models.detector;
     }
 
-    statusBadge.textContent = "MediaPipe 準備完了 (深層認識モデル読込中...)";
-    statusBadge.className = "badge ready";
+    setStatusBadge("statusMediaPipeReady", "badge ready");
     webcamBtn.disabled = false;
     if (addCameraBtn) addCameraBtn.disabled = false;
     if (externalCamToggleBtn) externalCamToggleBtn.disabled = false;
@@ -253,9 +319,9 @@ async function initModels() {
     deepNetLoadPromise = loadDeepRecognitionNet();
   } catch (err) {
     console.error("Failed to initialize MediaPipe models:", err);
-    statusBadge.textContent = "モデル読込エラー";
-    statusBadge.className = "badge error";
-    telemetrySummary.textContent = `初期化エラー: ${err.message || err}`;
+    initErrorDetail = err.message || String(err);
+    setStatusBadge("statusModelError", "badge error");
+    telemetrySummary.textContent = t("initError", { error: initErrorDetail });
   }
 }
 
@@ -277,22 +343,9 @@ async function loadDeepRecognitionNet() {
     ssdNetReady = ssdRes.status === "fulfilled";
     landmark68NetReady = lm68Res.status === "fulfilled";
 
-    if (deepNetReady && expressionNetReady && ssdNetReady) {
-      statusBadge.textContent = "全AIモデル準備完了 (MediaPipe + SSD横顔 + ResNet + 感情CNN)";
-      detectorSourceEl.textContent = "MP + SSD横顔 + ResNet-128D + EmotionCNN";
-    } else if (deepNetReady && expressionNetReady) {
-      statusBadge.textContent = "全AIモデル準備完了 (MediaPipe + ResNet + 感情CNN)";
-      detectorSourceEl.textContent = "MP + ResNet-128D + EmotionCNN";
-    } else if (deepNetReady) {
-      statusBadge.textContent = ssdNetReady
-        ? "全AIモデル準備完了 (MediaPipe + SSD横顔 + 128D ResNet)"
-        : "全AIモデル準備完了 (MediaPipe + 128D ResNet + FACS感情)";
-      detectorSourceEl.textContent = ssdNetReady
-        ? "MP + SSD横顔 + ResNet-128D + FACS"
-        : "MP + ResNet-128D + FACS";
-    } else if (expressionNetReady || ssdNetReady) {
-      statusBadge.textContent = "モデル準備完了 (MediaPipe + SSD/HOG + 感情CNN)";
-      detectorSourceEl.textContent = `MP${ssdNetReady ? " + SSD横顔" : ""} + HOG${expressionNetReady ? " + EmotionCNN" : " + FACS"}`;
+    if (deepNetReady || expressionNetReady || ssdNetReady) {
+      setStatusBadge(getCurrentReadyStatusKey(), "badge ready");
+      refreshDetectorSourceText();
     } else {
       throw new Error("Neural weights unavailable");
     }
@@ -302,8 +355,8 @@ async function loadDeepRecognitionNet() {
     }
   } catch (err) {
     console.warn("Deep neural nets fallback to Aligned HOG + FACS Emotion:", err);
-    statusBadge.textContent = "モデル準備完了 (MediaPipe + HOG + FACS感情)";
-    detectorSourceEl.textContent = "MP + HOG + FACS";
+    setStatusBadge("statusHogFacsFallback", "badge ready");
+    refreshDetectorSourceText();
   }
 }
 
@@ -495,14 +548,7 @@ function estimateFacePose(source, landmarks478, landmarks68, keypoints, bbox, sr
   const absYaw = Math.abs(yawDeg);
   const isProfile = absYaw >= 36;
   const isExtremeProfile = absYaw >= 54;
-  const poseLabel =
-    absYaw >= 52
-      ? yawDeg > 0
-        ? "横顔(右)"
-        : "横顔(左)"
-      : absYaw >= 30
-        ? "やや横向き"
-        : "正面";
+  const poseLabel = getPoseLabel({ yawDeg });
 
   return { yawDeg, isProfile, isExtremeProfile, poseLabel };
 }
@@ -1174,7 +1220,7 @@ function detectMaskFromAlignedPixels(imgData, poseInfo = null, facePx = 80) {
     isMasked,
     maskScore,
     confidence: isMasked ? Math.max(60, maskScore) : Math.max(60, 100 - maskScore),
-    statusText: isMasked ? "マスク着用" : "マスクなし",
+    statusText: isMasked ? t("masked") : t("unmasked"),
   };
 }
 
@@ -1856,7 +1902,8 @@ function assignIdentitiesToAllFaces(faces, isVideo = false) {
   if (personNames.length === 0) {
     for (const f of faces) {
       f.recognition = {
-        name: "未登録",
+        name: t("recUnregistered"),
+        unregistered: true,
         similarity: 0,
         matched: false,
         allScores: [],
@@ -1944,9 +1991,9 @@ function assignIdentitiesToAllFaces(faces, isVideo = false) {
           faces[i].track.lockedScore = entry.score;
         }
       } else {
-        const best = faces[i].allScores[0] || { person: "不明", score: 0 };
+        const best = faces[i].allScores[0] || { person: t("recUnknown"), score: 0 };
         faces[i].recognition = {
-          name: "不明",
+          name: t("recUnknown"),
           similarity: best.score,
           matched: false,
           allScores: faces[i].allScores,
@@ -1961,7 +2008,7 @@ function assignIdentitiesToAllFaces(faces, isVideo = false) {
     // Independent assignment with temporal hysteresis on video
     for (let i = 0; i < faces.length; i++) {
       const sorted = faces[i].allScores;
-      let chosen = sorted[0] || { person: "不明", score: 0 };
+      let chosen = sorted[0] || { person: t("recUnknown"), score: 0 };
       const locked = isVideo ? faces[i].track?.lockedPerson : null;
 
       if (locked) {
@@ -1980,7 +2027,7 @@ function assignIdentitiesToAllFaces(faces, isVideo = false) {
         locked && chosen.person === locked ? Math.max(40, minThreshold - 5) : minThreshold;
       const matched = chosen.score >= effThreshold;
       faces[i].recognition = {
-        name: matched ? chosen.person : "不明",
+        name: matched ? chosen.person : t("recUnknown"),
         similarity: chosen.score,
         matched,
         allScores: sorted,
@@ -2449,13 +2496,15 @@ function fuseAndBuildEmotion(
   facePx = 100
 ) {
   if (!facsScores && !geomScores && !cnnScores) {
+    const modeKey = isMasked ? "maskedOccluded" : "analyzingWait";
     return {
       key: "unknown",
       labelJa: isMasked ? "マスク遮蔽" : "解析中...",
-      labelEn: isMasked ? "Masked" : "Analyzing",
+      labelEn: isMasked ? "Masked" : "Analyzing...",
       color: "#94a3b8",
       confidence: 0,
-      modeLabel: isMasked ? "遮蔽 (ランドマーク外)" : "感情解析待機中",
+      modeKey,
+      modeLabel: getEmotionModeLabel(modeKey),
       breakdown: [],
       smoothedRaw: null,
     };
@@ -2464,10 +2513,10 @@ function fuseAndBuildEmotion(
   const calibratedCnn = calibrateCnnEmotionScores(cnnScores);
   const sizeTrust = facePx > 0 ? Math.max(0, Math.min(1, (facePx - 32) / 78)) : 0.7;
   const combined = {};
-  let modeLabel = "52点FACS";
+  let modeKey = "facs52";
 
   if (!isMasked && facsScores && geomScores && calibratedCnn) {
-    modeLabel = "52点FACS + 幾何AU + 補正CNN";
+    modeKey = "facs52GeomCnn";
     const wFacs = 0.22 + 0.26 * sizeTrust;
     const wGeom = 0.1 + 0.14 * sizeTrust;
     const wCnn = 0.68 - 0.4 * sizeTrust;
@@ -2478,29 +2527,29 @@ function fuseAndBuildEmotion(
         wCnn * (calibratedCnn[k] || 0);
     }
   } else if (!isMasked && facsScores && geomScores) {
-    modeLabel = "52点FACS + 幾何AU";
+    modeKey = "facs52Geom";
     for (const k of EMOTION_KEYS) {
       combined[k] = 0.62 * facsScores[k] + 0.38 * (geomScores[k] || 0);
     }
   } else if (!isMasked && facsScores && calibratedCnn) {
-    modeLabel = "52点FACS + 補正CNN";
+    modeKey = "facs52Cnn";
     const wFacs = 0.3 + 0.42 * sizeTrust;
     const wCnn = 1 - wFacs;
     for (const k of EMOTION_KEYS) {
       combined[k] = wFacs * facsScores[k] + wCnn * (calibratedCnn[k] || 0);
     }
   } else if (!facsScores && !geomScores && calibratedCnn) {
-    modeLabel = isMasked ? "補正CNN (マスク推定)" : "補正CNN";
+    modeKey = isMasked ? "cnnMasked" : "cnn";
     for (const k of EMOTION_KEYS) {
       combined[k] = calibratedCnn[k] || 0;
     }
   } else if (isMasked && facsScores && geomScores) {
-    modeLabel = "目元FACS + 幾何AU (マスク対応)";
+    modeKey = "eyeFacsGeomMasked";
     for (const k of EMOTION_KEYS) {
       combined[k] = 0.6 * facsScores[k] + 0.4 * (geomScores[k] || 0);
     }
   } else if (isMasked) {
-    modeLabel = "目元FACS (マスク対応)";
+    modeKey = "eyeFacsMasked";
     for (const k of EMOTION_KEYS) {
       combined[k] = (facsScores ? facsScores[k] : geomScores?.[k]) || 0;
     }
@@ -2509,6 +2558,7 @@ function fuseAndBuildEmotion(
       combined[k] = (facsScores ? facsScores[k] : geomScores?.[k]) || 0;
     }
   }
+  const modeLabel = getEmotionModeLabel(modeKey);
 
   // Small-face non-neutral consensus guard: prevent damped neutral landmarks from drowning out clear back-row expressions
   if (
@@ -2553,6 +2603,7 @@ function fuseAndBuildEmotion(
   return {
     ...EMOTION_DEFS[top.key],
     confidence: top.pct,
+    modeKey,
     modeLabel,
     breakdown,
     smoothedRaw: smoothed,
@@ -3796,7 +3847,7 @@ async function runHybridDetection(sourceElement, isVideo, timestampMs, slot = nu
         confidence: isMaskedSmooth
           ? Math.round(Math.max(60, tr.smoothedMaskScore))
           : Math.round(Math.max(60, 100 - tr.smoothedMaskScore)),
-        statusText: isMaskedSmooth ? "マスク着用" : "マスクなし",
+        statusText: isMaskedSmooth ? t("masked") : t("unmasked"),
       };
     }
 
@@ -4225,7 +4276,7 @@ function getActiveTargetContext() {
       height: uploadedImage.naturalHeight,
       detections: imageDetections,
       isVideo: false,
-      label: "画像",
+      label: t("imageLabel"),
     };
   }
   return null;
@@ -4242,13 +4293,13 @@ async function refreshCameraDevices() {
     if (availableVideoDevices.length === 0) {
       const opt = document.createElement("option");
       opt.value = "";
-      opt.textContent = "カメラ未検出";
+      opt.textContent = t("cameraNotDetected");
       cameraSelect.appendChild(opt);
     } else {
       availableVideoDevices.forEach((dev, idx) => {
         const opt = document.createElement("option");
         opt.value = dev.deviceId;
-        opt.textContent = dev.label || `カメラ ${idx + 1}`;
+        opt.textContent = dev.label || t("cameraNumbered", { n: idx + 1 });
         cameraSelect.appendChild(opt);
       });
       if (prevVal && availableVideoDevices.some((d) => d.deviceId === prevVal)) {
@@ -4277,7 +4328,7 @@ function updateCameraGridLayout() {
       cameraGrid.hidden = true;
       cameraGrid.className = "camera-grid";
     }
-    webcamBtn.textContent = "カメラ起動";
+    webcamBtn.textContent = t("btnStartCamera");
     if (uploadedImage.hidden) {
       placeholder.hidden = false;
       canvasElement.hidden = true;
@@ -4292,7 +4343,7 @@ function updateCameraGridLayout() {
     cameraGrid.hidden = false;
     cameraGrid.className = `camera-grid count-${Math.min(4, count)}`;
   }
-  webcamBtn.textContent = count > 1 ? "全カメラ停止" : "カメラ停止";
+  webcamBtn.textContent = count > 1 ? t("btnStopAllCameras") : t("btnStopCamera");
   if (addCameraBtn) addCameraBtn.disabled = count >= MAX_CAMERAS || !faceLandmarker;
   if (externalCamConnectBtn) externalCamConnectBtn.disabled = count >= MAX_CAMERAS || !faceLandmarker;
 
@@ -4378,7 +4429,7 @@ async function createCameraSlot(deviceId, preferredLabel = "") {
         video: deviceId ? { deviceId: { exact: deviceId } } : true,
       });
     } catch (err2) {
-      alert("カメラにアクセスできませんでした: " + err2.message);
+      alert(t("camAccessError", { error: err2.message }));
       return null;
     }
   }
@@ -4392,7 +4443,7 @@ async function createCameraSlot(deviceId, preferredLabel = "") {
   const label =
     preferredLabel ||
     track?.label ||
-    `カメラ ${activeCameras.length + 1}`;
+    t("cameraNumbered", { n: activeCameras.length + 1 });
   const defaultMirrored = !isLikelyExternalCameraLabel(label);
 
   const tileEl = document.createElement("div");
@@ -4420,18 +4471,19 @@ async function createCameraSlot(deviceId, preferredLabel = "") {
   actionsEl.className = "camera-tile-actions";
 
   const statusSpan = document.createElement("span");
-  statusSpan.textContent = "0人";
+  statusSpan.dataset.state = "zero";
+  statusSpan.textContent = t("camTileZeroFaces");
 
   const mirrorBtn = document.createElement("button");
   mirrorBtn.type = "button";
   mirrorBtn.className = "camera-tile-btn";
-  mirrorBtn.title = "左右反転を切り替え";
+  mirrorBtn.title = t("camTileMirrorTitle");
   mirrorBtn.textContent = "⇄";
 
   const closeBtn = document.createElement("button");
   closeBtn.type = "button";
   closeBtn.className = "camera-tile-btn close";
-  closeBtn.title = "このカメラを閉じる";
+  closeBtn.title = t("camTileCloseTitle");
   closeBtn.textContent = "×";
 
   actionsEl.append(statusSpan, mirrorBtn, closeBtn);
@@ -4454,6 +4506,8 @@ async function createCameraSlot(deviceId, preferredLabel = "") {
     ctx: tileCtx2d,
     drawingUtils: tileDrawingUtils,
     statusSpan,
+    mirrorBtn,
+    closeBtn,
     mirrored: defaultMirrored,
     isProcessing: false,
     lastVideoTime: -1,
@@ -4518,11 +4572,11 @@ async function createExternalCameraSlot(rawUrl, preferredLabel = "", mode = "aut
   try {
     parsed = new URL(trimmed);
   } catch {
-    alert("有効な http:// または https:// のカメラURLを入力してください。");
+    alert(t("extCamInvalidUrl"));
     return null;
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    alert("http:// または https:// のURLのみ対応しています。");
+    alert(t("extCamInvalidProtocol"));
     return null;
   }
 
@@ -4550,7 +4604,7 @@ async function createExternalCameraSlot(rawUrl, preferredLabel = "", mode = "aut
   const slotId = `cam_${nextCameraSlotSeq++}`;
   const label =
     String(preferredLabel || "").trim() ||
-    `外部カメラ (${parsed.hostname})`;
+    t("extCamDefaultLabel", { host: parsed.hostname });
   const proxyUrl = `/api/cam-proxy?url=${encodeURIComponent(trimmed)}`;
 
   const tileEl = document.createElement("div");
@@ -4572,18 +4626,19 @@ async function createExternalCameraSlot(rawUrl, preferredLabel = "", mode = "aut
   actionsEl.className = "camera-tile-actions";
 
   const statusSpan = document.createElement("span");
-  statusSpan.textContent = "接続中...";
+  statusSpan.dataset.state = "connecting";
+  statusSpan.textContent = t("camTileConnecting");
 
   const mirrorBtn = document.createElement("button");
   mirrorBtn.type = "button";
   mirrorBtn.className = "camera-tile-btn";
-  mirrorBtn.title = "左右反転を切り替え";
+  mirrorBtn.title = t("camTileMirrorTitle");
   mirrorBtn.textContent = "⇄";
 
   const closeBtn = document.createElement("button");
   closeBtn.type = "button";
   closeBtn.className = "camera-tile-btn close";
-  closeBtn.title = "このカメラを閉じる";
+  closeBtn.title = t("camTileCloseTitle");
   closeBtn.textContent = "×";
 
   actionsEl.append(statusSpan, mirrorBtn, closeBtn);
@@ -4609,6 +4664,8 @@ async function createExternalCameraSlot(rawUrl, preferredLabel = "", mode = "aut
     ctx: tileCtx2d,
     drawingUtils: tileDrawingUtils,
     statusSpan,
+    mirrorBtn,
+    closeBtn,
     mirrored: false,
     isProcessing: false,
     lastVideoTime: -1,
@@ -4647,7 +4704,8 @@ async function createExternalCameraSlot(rawUrl, preferredLabel = "", mode = "aut
     videoEl.loop = true;
     videoEl.src = proxyUrl;
     videoEl.onerror = () => {
-      statusSpan.textContent = "接続エラー";
+      statusSpan.dataset.state = "error";
+      statusSpan.textContent = t("camTileError");
     };
     slot.videoEl = videoEl;
     tileEl.append(videoEl, tileCanvasEl, barEl);
@@ -4671,7 +4729,8 @@ async function createExternalCameraSlot(rawUrl, preferredLabel = "", mode = "aut
         };
         loader.onerror = () => {
           if (disposed) return;
-          statusSpan.textContent = "接続エラー";
+          statusSpan.dataset.state = "error";
+          statusSpan.textContent = t("camTileError");
           snapshotTimer = setTimeout(fetchNextSnapshot, 650);
         };
         const sep = proxyUrl.includes("?") ? "&" : "?";
@@ -4680,13 +4739,15 @@ async function createExternalCameraSlot(rawUrl, preferredLabel = "", mode = "aut
       fetchNextSnapshot();
     } else {
       imgEl.onload = () => {
-        if (!disposed && statusSpan.textContent === "接続中...") {
-          statusSpan.textContent = "受信中";
+        if (!disposed && statusSpan.dataset.state === "connecting") {
+          statusSpan.dataset.state = "streaming";
+          statusSpan.textContent = t("camTileStreaming");
         }
       };
       imgEl.onerror = () => {
         if (!disposed) {
-          statusSpan.textContent = "接続エラー";
+          statusSpan.dataset.state = "error";
+          statusSpan.textContent = t("camTileError");
         }
       };
       imgEl.src = proxyUrl;
@@ -4817,12 +4878,19 @@ async function runCameraSchedulerLoop() {
         isActiveCam
       );
 
-      picked.statusSpan.textContent = `${picked.detections.length}人 • ${picked.fps}fps`;
+      picked.statusSpan.dataset.state = "faces";
+      picked.statusSpan.textContent = t("camTileFacesFps", {
+        count: picked.detections.length,
+        fps: picked.fps,
+      });
 
       const totalFaces = activeCameras.reduce((acc, c) => acc + c.detections.length, 0);
       faceCountEl.textContent =
         activeCameras.length > 1
-          ? `${totalFaces} (選択: ${getActiveCameraSlot()?.detections.length || 0})`
+          ? t("faceCountSelected", {
+              total: totalFaces,
+              active: getActiveCameraSlot()?.detections.length || 0,
+            })
           : String(totalFaces);
 
       const avgFps =
@@ -4846,7 +4914,7 @@ webcamBtn.addEventListener("click", async () => {
   }
   const chosenDeviceId = cameraSelect?.value || "";
   const chosenLabel =
-    cameraSelect?.selectedOptions?.[0]?.textContent || "カメラ 1";
+    cameraSelect?.selectedOptions?.[0]?.textContent || t("cameraNumbered", { n: 1 });
   await createCameraSlot(chosenDeviceId, chosenLabel);
 });
 
@@ -4869,10 +4937,10 @@ if (addCameraBtn) {
     }
 
     if (!targetDevice && activeCameras.length > 0) {
-      statusBadge.textContent = "追加可能な別カメラが検出されませんでした";
+      setStatusBadge("statusNoExtraCamera");
       setTimeout(() => {
-        if (deepNetReady) {
-          statusBadge.textContent = "全AIモデル準備完了 (MediaPipe + SSD横顔 + ResNet + 感情CNN)";
+        if (currentStatusState.key === "statusNoExtraCamera" && faceLandmarker) {
+          setStatusBadge(getCurrentReadyStatusKey(), "badge ready");
         }
       }, 2400);
       return;
@@ -4947,15 +5015,15 @@ imageUpload.addEventListener("change", async (e) => {
     }
 
     if (!ssdNetReady && deepNetLoadPromise) {
-      statusBadge.textContent = "AIモデル待機・大人数スキャン中...";
+      setStatusBadge("statusWaitingCrowdModels");
       await Promise.race([
         deepNetLoadPromise,
         new Promise((r) => setTimeout(r, 8000)),
       ]);
     }
 
-    const prevStatusText = statusBadge.textContent;
-    statusBadge.textContent = "大人数AIスキャン中...";
+    const prevStatusState = { ...currentStatusState };
+    setStatusBadge("statusScanningCrowd");
     try {
       imageDetections = await runHybridDetection(
         uploadedImage,
@@ -4966,8 +5034,8 @@ imageUpload.addEventListener("change", async (e) => {
       currentDetections = imageDetections;
       renderDetections(currentDetections, false);
     } finally {
-      if (statusBadge.textContent === "大人数AIスキャン中...") {
-        statusBadge.textContent = prevStatusText;
+      if (currentStatusState.key === "statusScanningCrowd") {
+        setStatusBadge(prevStatusState.key, prevStatusState.className, prevStatusState.params);
       }
       URL.revokeObjectURL(url);
     }
@@ -5167,7 +5235,8 @@ function renderDetectionsToCanvas(
     targetCtx.strokeRect(bx, by, bw, bh);
 
     // Top Identity / Mask Pills (adapted for single/medium/50+ dense crowds)
-    const rec = face.recognition || { name: "不明", similarity: 0, matched: false };
+    const rec = face.recognition || { name: t("recUnknown"), similarity: 0, matched: false };
+    const displayRecName = formatRecognitionName(rec);
     const badgeH = isDenseCrowd ? 15 : isMediumGroup ? 18 : 22;
     const fontSpec = isDenseCrowd
       ? "bold 10px system-ui, sans-serif"
@@ -5178,25 +5247,30 @@ function renderDetectionsToCanvas(
 
     let topPills;
     const isProfileView = Boolean(face.pose?.isProfile);
-    const poseShort = isProfileView ? ` ${face.pose.poseLabel}` : "";
+    const poseLabel = getPoseLabel(face.pose);
     if (isDenseCrowd) {
-      const shortName = rec.matched ? `#${idx + 1} ${rec.name}` : `#${idx + 1}`;
+      const shortName = rec.matched ? `#${idx + 1} ${displayRecName}` : `#${idx + 1}`;
       topPills = [{ text: isMasked ? `${shortName} [M]` : shortName, bg: boxColor }];
     } else if (isMediumGroup) {
       const medName = rec.matched
-        ? `#${idx + 1} ${rec.name} (${rec.similarity}%)`
-        : `#${idx + 1} ${rec.name}`;
-      topPills = [{ text: `${medName}${isMasked ? " [マスク]" : ""}${isProfileView ? " 横顔" : ""}`, bg: boxColor }];
+        ? `#${idx + 1} ${displayRecName} (${rec.similarity}%)`
+        : `#${idx + 1} ${displayRecName}`;
+      topPills = [
+        {
+          text: `${medName}${isMasked ? t("maskTagShort") : ""}${isProfileView ? t("profileTagShort") : ""}`,
+          bg: boxColor,
+        },
+      ];
     } else {
       const fullName = rec.matched
-        ? `#${idx + 1} ${rec.name} (${rec.similarity}%)`
-        : `#${idx + 1} ${rec.name}`;
+        ? `#${idx + 1} ${displayRecName} (${rec.similarity}%)`
+        : `#${idx + 1} ${displayRecName}`;
       topPills = [
         { text: fullName, bg: boxColor },
-        { text: isMasked ? "マスク着用" : "マスクなし", bg: isMasked ? "#f59e0b" : "#10b981" },
+        { text: isMasked ? t("masked") : t("unmasked"), bg: isMasked ? "#f59e0b" : "#10b981" },
       ];
-      if (isProfileView && poseShort) {
-        topPills.push({ text: face.pose.poseLabel, bg: "#38bdf8" });
+      if (isProfileView && poseLabel) {
+        topPills.push({ text: poseLabel, bg: "#38bdf8" });
       }
     }
     drawPillRow(targetCtx, bx, bw, topY, badgeH, fontSpec, topPills, isMirrored);
@@ -5205,13 +5279,11 @@ function renderDetectionsToCanvas(
     if ((!toggleEmotion || toggleEmotion.checked) && face.emotion) {
       let emoText;
       if (face.emotion.key === "unknown") {
-        emoText = face.emotion.labelJa;
-      } else if (isDenseCrowd) {
-        emoText = `${face.emotion.labelJa} ${face.emotion.confidence}%`;
-      } else if (isMediumGroup) {
-        emoText = `${face.emotion.labelJa} ${face.emotion.confidence}%`;
+        emoText = getEmotionLabel(face.emotion);
+      } else if (isDenseCrowd || isMediumGroup) {
+        emoText = `${getEmotionLabel(face.emotion)} ${face.emotion.confidence}%`;
       } else {
-        emoText = `${face.emotion.labelJa} (${face.emotion.labelEn}) ${face.emotion.confidence}%`;
+        emoText = `${getEmotionDisplayPair(face.emotion)} ${face.emotion.confidence}%`;
       }
 
       const emoTopY =
@@ -5370,9 +5442,9 @@ function updateTargetFaceDropdown(count) {
   const options = [];
   const total = Math.max(1, count);
   for (let i = 0; i < total; i++) {
-    options.push(`<option value="${i}">顔 #${i + 1}</option>`);
+    options.push(`<option value="${i}">${escapeHtml(t("targetFaceItemOption", { n: i + 1 }))}</option>`);
   }
-  options.push(`<option value="all">検出された全員 (${count}人)</option>`);
+  options.push(`<option value="all">${escapeHtml(t("targetFaceAllCountOption", { count }))}</option>`);
   targetFaceSelect.innerHTML = options.join("");
   if (prevValue === "all" || Number(prevValue) < total) {
     targetFaceSelect.value = prevValue;
@@ -5397,8 +5469,10 @@ function updateTelemetryUI(faces, force = false) {
   if (!faces.length) {
     const cam = getActiveCameraSlot();
     telemetrySummary.textContent = cam
-      ? `${cam.label}: フレーム内の顔を待機中...`
-      : "フレーム内の顔を待機中...";
+      ? t("telemetryWaitingCam", { label: cam.label })
+      : activeCameras.length > 0 || (!uploadedImage.hidden && uploadedImage.naturalWidth > 0)
+        ? t("telemetryWaiting")
+        : t("telemetryIdle");
     if (emotionPanel) emotionPanel.innerHTML = "";
     blendshapesList.innerHTML = "";
     return;
@@ -5413,7 +5487,14 @@ function updateTelemetryUI(faces, force = false) {
   const activeCam = getActiveCameraSlot();
   const camBannerHtml =
     activeCameras.length > 1 && activeCam
-      ? `<div style="font-size:0.75rem;color:#93c5fd;margin-bottom:0.35rem;font-weight:600;">選択カメラ: ${escapeHtml(activeCam.label)} (${faces.length}人 / 全${activeCameras.length}台合計 ${activeCameras.reduce((a, c) => a + c.detections.length, 0)}人)</div>`
+      ? `<div style="font-size:0.75rem;color:#93c5fd;margin-bottom:0.35rem;font-weight:600;">${escapeHtml(
+          t("telemetryCamBanner", {
+            label: activeCam.label,
+            faces: faces.length,
+            cams: activeCameras.length,
+            total: activeCameras.reduce((a, c) => a + c.detections.length, 0),
+          })
+        )}</div>`
       : "";
 
   const selectedIdx = getSelectedFaceIndex(faces.length);
@@ -5425,39 +5506,44 @@ function updateTelemetryUI(faces, force = false) {
       .map((f, idx) => {
       const isMasked = f.maskInfo?.isMasked;
       const maskBadge = isMasked
-        ? `<span style="color:#fbbf24;font-weight:700;">[マスク ${f.maskInfo.confidence}%]</span>`
-        : `<span style="color:#34d399;font-weight:700;">[素顔 ${f.maskInfo.confidence}%]</span>`;
+        ? `<span style="color:#fbbf24;font-weight:700;">${escapeHtml(t("maskedBadge", { conf: f.maskInfo.confidence }))}</span>`
+        : `<span style="color:#34d399;font-weight:700;">${escapeHtml(t("bareFaceBadge", { conf: f.maskInfo.confidence }))}</span>`;
 
+      const recName = formatRecognitionName(f.recognition);
       const recStr = f.recognition?.matched
-        ? `<strong style="color:#fff;">${escapeHtml(f.recognition.name)}</strong> (${f.recognition.similarity}%)`
-        : `<span style="color:#94a3b8;">${escapeHtml(f.recognition?.name || "不明")}</span>`;
+        ? `<strong style="color:#fff;">${escapeHtml(recName)}</strong> (${f.recognition.similarity}%)`
+        : `<span style="color:#94a3b8;">${escapeHtml(recName)}</span>`;
 
       const emoTag = f.emotion
-        ? `<span style="color:${f.emotion.color};font-weight:700;">${escapeHtml(f.emotion.labelJa)}${f.emotion.confidence ? ` ${f.emotion.confidence}%` : ""}</span>`
+        ? `<span style="color:${f.emotion.color};font-weight:700;">${escapeHtml(getEmotionLabel(f.emotion))}${f.emotion.confidence ? ` ${f.emotion.confidence}%` : ""}</span>`
         : "";
 
-      const poseLabel = f.pose?.poseLabel || "正面";
+      const poseLabel = getPoseLabel(f.pose);
       const engineTag =
         f.source === "ssd-profile"
-          ? "SSD横顔"
+          ? t("engineSsdProfile")
           : f.source === "mesh-478"
             ? "478Mesh"
             : "Blaze";
-      const poseTag = `<span style="color:${f.pose?.isProfile ? "#38bdf8" : "#94a3b8"};font-size:0.74rem;">[${escapeHtml(poseLabel)}・${engineTag}]</span>`;
+      const poseTag = `<span style="color:${f.pose?.isProfile ? "#38bdf8" : "#94a3b8"};font-size:0.74rem;">[${escapeHtml(poseLabel)}・${escapeHtml(engineTag)}]</span>`;
       const qualityTag = f.cvQuality
-        ? `<span style="color:#64748b;font-size:0.71rem;">[画質 ${Math.round(f.cvQuality.quality * 100)}%]</span>`
+        ? `<span style="color:#64748b;font-size:0.71rem;">${escapeHtml(t("telemetryQuality", { pct: Math.round(f.cvQuality.quality * 100) }))}</span>`
         : "";
 
       const candidates =
         faces.length <= 10 && (f.allScores || []).length > 0
-          ? `<div style="font-size:0.71rem;color:#939bb2;">候補 → ${(f.allScores || [])
-              .slice(0, 3)
-              .map((c) => `${escapeHtml(c.person)}:${c.score}%`)
-              .join(", ")}</div>`
+          ? `<div style="font-size:0.71rem;color:#939bb2;">${escapeHtml(
+              t("telemetryCandidates", {
+                list: (f.allScores || [])
+                  .slice(0, 3)
+                  .map((c) => `${c.person}:${c.score}%`)
+                  .join(", "),
+              })
+            )}</div>`
           : "";
 
       const selectedCls = idx === selectedIdx ? " selected" : "";
-      return `<div class="telemetry-face-item${selectedCls}" data-face-idx="${idx}" title="クリックして顔 #${idx + 1} の感情詳細を表示">
+      return `<div class="telemetry-face-item${selectedCls}" data-face-idx="${idx}" title="${escapeHtml(t("telemetryFaceTitle", { n: idx + 1 }))}">
         <strong>#${idx + 1}:</strong> ${recStr} ${maskBadge} ${poseTag} ${qualityTag} ${emoTag}
         ${candidates}
       </div>`;
@@ -5483,15 +5569,15 @@ function updateTelemetryUI(faces, force = false) {
         .sort((a, b) => counts[b] - counts[a])
         .map((k) => {
           const def = EMOTION_DEFS[k];
-          return `<span class="crowd-emo-chip" style="border-color:${def.color}55;"><span class="emotion-swatch" style="background:${def.color};margin-right:4px;"></span>${def.labelJa} <strong>${counts[k]}人</strong></span>`;
+          return `<span class="crowd-emo-chip" style="border-color:${def.color}55;"><span class="emotion-swatch" style="background:${def.color};margin-right:4px;"></span>${escapeHtml(getEmotionLabel(def))} <strong>${escapeHtml(t("crowdChipCount", { count: counts[k] }))}</strong></span>`;
         })
         .join("");
       if (chips) {
         const countLabel =
           analyzedCount < faces.length
-            ? `${analyzedCount}/${faces.length}人`
-            : `${faces.length}人`;
-        crowdSummaryHtml = `<div class="crowd-emotion-summary"><span>全体感情 (${countLabel}):</span>${chips}</div>`;
+            ? t("crowdCountPartial", { analyzed: analyzedCount, total: faces.length })
+            : t("crowdCountTotal", { total: faces.length });
+        crowdSummaryHtml = `<div class="crowd-emotion-summary"><span>${escapeHtml(t("crowdSummaryTitle", { count: countLabel }))}</span>${chips}</div>`;
       }
     }
 
@@ -5501,7 +5587,7 @@ function updateTelemetryUI(faces, force = false) {
         .map(
           (item, i) => `
           <div class="emotion-row${i === 0 ? " active" : ""}">
-            <span class="emotion-name"><span class="emotion-swatch" style="background:${item.color};margin-right:5px;"></span>${item.labelJa} (${item.labelEn})</span>
+            <span class="emotion-name"><span class="emotion-swatch" style="background:${item.color};margin-right:5px;"></span>${escapeHtml(getEmotionDisplayPair(item))}</span>
             <div class="emotion-bar-track">
               <div class="emotion-bar-fill" style="width:${item.pct}%;background:${item.color};"></div>
             </div>
@@ -5516,8 +5602,8 @@ function updateTelemetryUI(faces, force = false) {
           <div class="emotion-hero-left">
             <span class="emotion-swatch" style="background:${emo.color};"></span>
             <div>
-              <div class="emotion-title">顔 #${selectedIdx + 1}: ${escapeHtml(emo.labelJa)} (${escapeHtml(emo.labelEn)})</div>
-              <div class="emotion-sub">${escapeHtml(emo.modeLabel)}</div>
+              <div class="emotion-title">${escapeHtml(t("emotionHeroTitle", { n: selectedIdx + 1, label: getEmotionDisplayPair(emo) }))}</div>
+              <div class="emotion-sub">${escapeHtml(getEmotionModeLabel(emo))}</div>
             </div>
           </div>
           <span class="emotion-conf" style="color:${emo.color};">${emo.confidence ? `${emo.confidence}%` : "--"}</span>
@@ -5536,13 +5622,13 @@ function updateTelemetryUI(faces, force = false) {
     .slice(0, 5);
 
   blendshapesList.innerHTML = topBlendshapes.length
-    ? `<div class="blendshapes-header">上位ブレンドシェイプ (微表情筋 — 顔 #${selectedIdx + 1})</div>` +
+    ? `<div class="blendshapes-header">${escapeHtml(t("blendshapesHeader", { n: selectedIdx + 1 }))}</div>` +
       topBlendshapes
         .map((b) => {
-          const label = BLENDSHAPE_JA_LABELS[b.categoryName] || b.categoryName;
+          const label = getBlendshapeLabel(b.categoryName, BLENDSHAPE_JA_LABELS);
           return `
           <div class="blend-row">
-            <span class="blend-name" title="${label} (${b.categoryName})">${label}</span>
+            <span class="blend-name" title="${escapeHtml(label)} (${escapeHtml(b.categoryName)})">${escapeHtml(label)}</span>
             <div class="blend-bar-track">
               <div class="blend-bar-fill" style="width: ${(b.score * 100).toFixed(1)}%"></div>
             </div>
@@ -5596,7 +5682,7 @@ async function captureCurrentFaceSample() {
     ]);
   }
 
-  const baseName = personNameInput.value.trim() || "人物_1";
+  const baseName = personNameInput.value.trim() || t("defaultPersonName");
   const pose = sampleNoteSelect.value;
   const targetVal = targetFaceSelect.value;
 
@@ -5613,7 +5699,7 @@ async function captureCurrentFaceSample() {
     if (!face || face.coasted) continue;
 
     const personLabel =
-      indicesToCapture.length > 1 ? `${baseName}_顔${idx + 1}` : baseName;
+      indicesToCapture.length > 1 ? `${baseName}_${t("faceSuffix")}${idx + 1}` : baseName;
 
     // Align crop for lazy JPEG thumbnail & fresh 128-D Deep ResNet descriptors
     let thumbDataUrl = face.thumbDataUrl || null;
@@ -5736,7 +5822,7 @@ burstBtn.addEventListener("click", () => {
         const ok = await captureCurrentFaceSample();
         if (ok) {
           count++;
-          burstBtn.textContent = `登録中 (${count}/5) 少し左右へ...`;
+          burstBtn.textContent = t("burstProgress", { count });
         }
       } finally {
         capturing = false;
@@ -5744,7 +5830,7 @@ burstBtn.addEventListener("click", () => {
     }
     if (count >= 5 || attempts >= 10) {
       clearInterval(interval);
-      burstBtn.textContent = "5連写登録（推奨）";
+      burstBtn.textContent = t("btnBurstRegister");
       burstBtn.disabled = !currentDetections.length;
     }
   }, 420);
@@ -5760,7 +5846,7 @@ function renderDatasetList() {
   clearBtn.disabled = !hasSamples;
 
   if (!hasSamples) {
-    datasetList.innerHTML = `<li class="empty-item">登録データがありません。名前を入力して「5連写登録（推奨）」をクリックしてください。</li>`;
+    datasetList.innerHTML = `<li class="empty-item">${escapeHtml(t("datasetEmpty"))}</li>`;
     return;
   }
 
@@ -5776,11 +5862,11 @@ function renderDatasetList() {
           }
           <div>
             <strong>${escapeHtml(s.person)}</strong>
-            <span class="meta"> • ${s.isMasked ? "マスク着用" : "マスクなし"}${s.emotion ? ` • ${escapeHtml(s.emotion.labelJa)}` : ""}</span>
-            <div class="meta">${s.deepDescriptor ? "128D-ResNet + HOG" : "高精度HOG"} • ${new Date(s.timestamp).toLocaleTimeString("ja-JP")}</div>
+            <span class="meta"> • ${escapeHtml(s.isMasked ? t("masked") : t("unmasked"))}${s.emotion ? ` • ${escapeHtml(getEmotionLabel(s.emotion))}` : ""}</span>
+            <div class="meta">${escapeHtml(s.deepDescriptor ? "128D-ResNet + HOG" : t("highPrecisionHog"))} • ${new Date(s.timestamp).toLocaleTimeString(getLocale())}</div>
           </div>
         </div>
-        <button class="btn secondary small" data-remove="${idx}">削除</button>
+        <button class="btn secondary small" data-remove="${idx}">${escapeHtml(t("btnDelete"))}</button>
       </li>`
     )
     .join("");
@@ -5885,7 +5971,7 @@ function getDefaultLectureTitle() {
   const d = String(now.getDate()).padStart(2, "0");
   const hh = String(now.getHours()).padStart(2, "0");
   const mm = String(now.getMinutes()).padStart(2, "0");
-  return `講義レポート ${y}/${m}/${d} ${hh}:${mm}`;
+  return t("defaultLectureTitle", { y, m, d, hh, mm });
 }
 
 function createEmptyLectureSession() {
@@ -5909,7 +5995,7 @@ function summarizeLectureTimeline(timeline) {
       neutralPct: 0,
       badPct: 0,
       lectureScore: null,
-      verdictLabel: "データなし",
+      verdictLabel: getVerdictLabel("", false),
       verdictClass: "",
       avgEmotions: Object.fromEntries(EMOTION_KEYS.map((k) => [k, 0])),
     };
@@ -5945,18 +6031,15 @@ function summarizeLectureTimeline(timeline) {
     Math.min(100, Math.round(goodPct * 1.0 + neutralPct * 0.6))
   );
 
-  let verdictLabel = "改善の余地あり";
   let verdictClass = "poor";
   if (lectureScore >= 75) {
-    verdictLabel = "素晴らしい講義";
     verdictClass = "excellent";
   } else if (lectureScore >= 60) {
-    verdictLabel = "良好な講義";
     verdictClass = "good";
   } else if (lectureScore >= 45) {
-    verdictLabel = "普通・標準的";
     verdictClass = "average";
   }
+  const verdictLabel = getVerdictLabel(verdictClass, true);
 
   const avgEmotions = {};
   for (const k of EMOTION_KEYS) {
@@ -5997,11 +6080,11 @@ function recordLectureSnapshot(showEmptyNotice = false) {
   }
   if (validFaces.length === 0) {
     if (showEmptyNotice && lectureStatusBadge && !lectureRecording) {
-      lectureStatusBadge.textContent = "顔が未検出のため記録できません";
+      lectureStatusBadge.textContent = t("lectureStatusNoFace");
       lectureStatusBadge.className = "badge loading";
       setTimeout(() => {
         if (!lectureRecording) {
-          lectureStatusBadge.textContent = "待機中";
+          lectureStatusBadge.textContent = t("lectureStatusIdle");
           lectureStatusBadge.className = "badge idle";
         }
       }, 2200);
@@ -6060,7 +6143,7 @@ function initLectureCharts() {
         labels: [],
         datasets: [
           {
-            label: "良い (%)",
+            label: t("chartGood"),
             data: [],
             borderColor: "#10b981",
             backgroundColor: "rgba(16, 185, 129, 0.14)",
@@ -6069,7 +6152,7 @@ function initLectureCharts() {
             pointRadius: 2,
           },
           {
-            label: "平常 (%)",
+            label: t("chartNeutral"),
             data: [],
             borderColor: "#94a3b8",
             backgroundColor: "rgba(148, 163, 184, 0.08)",
@@ -6078,7 +6161,7 @@ function initLectureCharts() {
             pointRadius: 2,
           },
           {
-            label: "悪い (%)",
+            label: t("chartBad"),
             data: [],
             borderColor: "#ef4444",
             backgroundColor: "rgba(239, 68, 68, 0.14)",
@@ -6121,7 +6204,7 @@ function initLectureCharts() {
     doughnutChart = new window.Chart(doughnutCanvas.getContext("2d"), {
       type: "doughnut",
       data: {
-        labels: ["良い (%)", "平常 (%)", "悪い (%)"],
+        labels: [t("chartGood"), t("chartNeutral"), t("chartBad")],
         datasets: [
           {
             data: [0, 0, 0],
@@ -6166,11 +6249,14 @@ function updateLectureDashboard() {
       summary.lectureScore !== null ? `${summary.lectureScore}%` : "--%";
   }
   if (lectureVerdictBadge) {
-    lectureVerdictBadge.textContent = summary.verdictLabel;
+    lectureVerdictBadge.textContent = getVerdictLabel(summary.verdictClass, hasData);
     lectureVerdictBadge.className = `verdict-pill ${summary.verdictClass}`.trim();
   }
   if (lectureMetaInfo) {
-    lectureMetaInfo.textContent = `サンプル数: ${summary.sampleCount}件 • 平均人数: ${summary.avgFaceCount}人`;
+    lectureMetaInfo.textContent = t("kpiMetaInfo", {
+      count: summary.sampleCount,
+      avg: summary.avgFaceCount,
+    });
   }
 
   if (lectureGoodPctEl) lectureGoodPctEl.textContent = `${summary.goodPct}%`;
@@ -6186,11 +6272,14 @@ function updateLectureDashboard() {
 
   if (lectureTimerText && !lectureRecording) {
     const lastSec = hasData ? timeline[timeline.length - 1].elapsedSec : 0;
-    lectureTimerText.textContent = `経過時間: ${formatElapsedTime(lastSec)}`;
+    lectureTimerText.textContent = t("chartElapsed", { time: formatElapsedTime(lastSec) });
   }
 
   if (timelineChart) {
     timelineChart.data.labels = timeline.map((p) => formatElapsedTime(p.elapsedSec));
+    timelineChart.data.datasets[0].label = t("chartGood");
+    timelineChart.data.datasets[1].label = t("chartNeutral");
+    timelineChart.data.datasets[2].label = t("chartBad");
     timelineChart.data.datasets[0].data = timeline.map((p) => p.goodPct);
     timelineChart.data.datasets[1].data = timeline.map((p) => p.neutralPct);
     timelineChart.data.datasets[2].data = timeline.map((p) => p.badPct);
@@ -6200,8 +6289,8 @@ function updateLectureDashboard() {
   if (doughnutChart) {
     const mode = lecturePieMode ? lecturePieMode.value : "sentiment";
     if (mode === "emotions") {
-      doughnutChart.data.labels = EMOTION_KEYS.map(
-        (k) => `${EMOTION_DEFS[k].labelJa} (${EMOTION_DEFS[k].labelEn})`
+      doughnutChart.data.labels = EMOTION_KEYS.map((k) =>
+        getEmotionDisplayPair(EMOTION_DEFS[k])
       );
       doughnutChart.data.datasets[0].data = EMOTION_KEYS.map((k) =>
         Math.round((summary.avgEmotions[k] || 0) * 100)
@@ -6210,7 +6299,7 @@ function updateLectureDashboard() {
         (k) => EMOTION_DEFS[k].color
       );
     } else {
-      doughnutChart.data.labels = ["良い (%)", "平常 (%)", "悪い (%)"];
+      doughnutChart.data.labels = [t("chartGood"), t("chartNeutral"), t("chartBad")];
       doughnutChart.data.datasets[0].data = [
         summary.goodPct,
         summary.neutralPct,
@@ -6278,15 +6367,17 @@ function renderLectureHistory() {
   }
 
   if (savedLectures.length === 0) {
-    lectureHistoryList.innerHTML = `<li class="empty-item">保存された講義データはまだありません。「講義記録を開始」して終了すると自動保存されます。</li>`;
+    lectureHistoryList.innerHTML = `<li class="empty-item">${escapeHtml(t("historyEmpty"))}</li>`;
     return;
   }
 
   lectureHistoryList.innerHTML = savedLectures
     .map((lec, idx) => {
       const s = lec.summary || summarizeLectureTimeline(lec.timeline);
+      const hasTimeline = (lec.timeline || []).length > 0;
+      const verdictText = getVerdictLabel(s.verdictClass, hasTimeline);
       const isSelected = activeLecture && activeLecture.id === lec.id;
-      const dateStr = new Date(lec.startedAt).toLocaleString("ja-JP", {
+      const dateStr = new Date(lec.startedAt).toLocaleString(getLocale(), {
         month: "2-digit",
         day: "2-digit",
         hour: "2-digit",
@@ -6296,14 +6387,28 @@ function renderLectureHistory() {
         <li class="lecture-history-item ${isSelected ? "active" : ""}">
           <div>
             <strong>${escapeHtml(lec.title)}</strong>
-            <span class="verdict-pill ${s.verdictClass}" style="margin-left:0.4rem;">スコア ${s.lectureScore ?? "--"}% (${escapeHtml(s.verdictLabel)})</span>
+            <span class="verdict-pill ${s.verdictClass}" style="margin-left:0.4rem;">${escapeHtml(
+              t("historyItemScore", {
+                score: s.lectureScore ?? "--",
+                verdict: verdictText,
+              })
+            )}</span>
             <div class="lecture-history-meta">
-              ${dateStr} • 良い ${s.goodPct}% / 平常 ${s.neutralPct}% / 悪い ${s.badPct}% • ${s.sampleCount}サンプル (平均${s.avgFaceCount}人)
+              ${escapeHtml(
+                t("historyItemMeta", {
+                  date: dateStr,
+                  good: s.goodPct,
+                  neutral: s.neutralPct,
+                  bad: s.badPct,
+                  samples: s.sampleCount,
+                  avg: s.avgFaceCount,
+                })
+              )}
             </div>
           </div>
           <div class="lecture-history-actions">
-            <button class="btn secondary small" data-load-lecture="${idx}">グラフ表示</button>
-            <button class="btn danger small" data-del-lecture="${idx}">削除</button>
+            <button class="btn secondary small" data-load-lecture="${idx}">${escapeHtml(t("btnShowChart"))}</button>
+            <button class="btn danger small" data-del-lecture="${idx}">${escapeHtml(t("btnDelete"))}</button>
           </div>
         </li>
       `;
@@ -6342,11 +6447,11 @@ function startLectureRecording() {
   lectureRecording = true;
 
   if (lectureToggleBtn) {
-    lectureToggleBtn.textContent = "記録停止・保存";
+    lectureToggleBtn.textContent = t("btnLectureStop");
     lectureToggleBtn.className = "btn danger";
   }
   if (lectureStatusBadge) {
-    lectureStatusBadge.textContent = "● 記録中";
+    lectureStatusBadge.textContent = t("lectureStatusRecording");
     lectureStatusBadge.className = "badge recording";
   }
 
@@ -6364,9 +6469,12 @@ function startLectureRecording() {
     const elapsed = Math.round(
       (Date.now() - new Date(activeLecture.startedAt).getTime()) / 1000
     );
-    lectureTimerText.textContent = `経過時間: ${formatElapsedTime(elapsed)}`;
+    lectureTimerText.textContent = t("chartElapsed", { time: formatElapsedTime(elapsed) });
     if (lectureStatusBadge) {
-      lectureStatusBadge.textContent = `● 記録中 ${formatElapsedTime(elapsed)} (${activeLecture.timeline.length}件)`;
+      lectureStatusBadge.textContent = t("lectureStatusRecordingProgress", {
+        time: formatElapsedTime(elapsed),
+        count: activeLecture.timeline.length,
+      });
     }
   }, 500);
 }
@@ -6383,11 +6491,11 @@ function stopLectureRecording(saveToHistory = true) {
   }
 
   if (lectureToggleBtn) {
-    lectureToggleBtn.textContent = "講義記録を開始";
+    lectureToggleBtn.textContent = t("btnLectureStart");
     lectureToggleBtn.className = "btn accent";
   }
   if (lectureStatusBadge) {
-    lectureStatusBadge.textContent = "待機中";
+    lectureStatusBadge.textContent = t("lectureStatusIdle");
     lectureStatusBadge.className = "badge idle";
   }
 
@@ -6520,7 +6628,121 @@ if (lectureClearHistoryBtn) {
   });
 }
 
-// Initialize lecture dashboard & load saved lecture sessions on startup
+function applyLanguage(lang) {
+  const activeLang = setLang(lang);
+
+  if (langToggle) {
+    langToggle.querySelectorAll(".lang-btn").forEach((btn) => {
+      const isMatch = btn.dataset.lang === activeLang;
+      btn.classList.toggle("active", isMatch);
+      btn.setAttribute("aria-pressed", isMatch ? "true" : "false");
+    });
+  }
+
+  applyStaticTranslations(document);
+
+  // Re-apply dynamic status badge & engine label
+  setStatusBadge(currentStatusState.key, currentStatusState.className, currentStatusState.params);
+  refreshDetectorSourceText();
+  if (currentStatusState.key === "statusModelError" && initErrorDetail) {
+    telemetrySummary.textContent = t("initError", { error: initErrorDetail });
+  }
+
+  // Refresh camera select fallback labels & active camera tiles
+  if (availableVideoDevices.length > 0 || (cameraSelect && cameraSelect.options.length > 0)) {
+    if (availableVideoDevices.length > 0) {
+      availableVideoDevices.forEach((dev, idx) => {
+        const opt = cameraSelect.options[idx];
+        if (opt && !dev.label) {
+          opt.textContent = t("cameraNumbered", { n: idx + 1 });
+        }
+      });
+    } else if (cameraSelect && cameraSelect.options[0]) {
+      const firstOpt = cameraSelect.options[0];
+      firstOpt.textContent = firstOpt.dataset.i18n
+        ? t(firstOpt.dataset.i18n)
+        : t("cameraNotDetected");
+    }
+  }
+
+  updateCameraGridLayout();
+  activeCameras.forEach((cam) => {
+    if (cam.mirrorBtn) cam.mirrorBtn.title = t("camTileMirrorTitle");
+    if (cam.closeBtn) cam.closeBtn.title = t("camTileCloseTitle");
+    if (cam.statusSpan) {
+      const state = cam.statusSpan.dataset.state;
+      if (state === "connecting") cam.statusSpan.textContent = t("camTileConnecting");
+      else if (state === "streaming") cam.statusSpan.textContent = t("camTileStreaming");
+      else if (state === "error") cam.statusSpan.textContent = t("camTileError");
+      else if (state === "faces") {
+        cam.statusSpan.textContent = t("camTileFacesFps", {
+          count: cam.detections.length,
+          fps: cam.fps,
+        });
+      } else {
+        cam.statusSpan.textContent = t("camTileZeroFaces");
+      }
+    }
+    const isActiveCam = cam.id === activeCameraId;
+    renderDetectionsToCanvas(
+      cam.detections,
+      cam.canvasEl,
+      cam.ctx,
+      cam.drawingUtils,
+      cam.mirrored,
+      isActiveCam
+    );
+  });
+
+  if (activeCameras.length === 0 && !uploadedImage.hidden && uploadedImage.naturalWidth > 0) {
+    renderDetections(currentDetections, false);
+  }
+
+  if (targetFaceSelect) {
+    targetFaceSelect.dataset.lastCount = "";
+    updateTargetFaceDropdown(currentDetections.length);
+  }
+
+  if (currentStatusState.key !== "statusModelError") {
+    updateTelemetryUI(currentDetections, true);
+  }
+
+  renderDatasetList();
+  updateLectureDashboard();
+  renderLectureHistory();
+
+  if (lectureRecording && activeLecture) {
+    if (lectureToggleBtn) lectureToggleBtn.textContent = t("btnLectureStop");
+    const elapsed = Math.round(
+      (Date.now() - new Date(activeLecture.startedAt).getTime()) / 1000
+    );
+    if (lectureTimerText) {
+      lectureTimerText.textContent = t("chartElapsed", { time: formatElapsedTime(elapsed) });
+    }
+    if (lectureStatusBadge) {
+      lectureStatusBadge.textContent = t("lectureStatusRecordingProgress", {
+        time: formatElapsedTime(elapsed),
+        count: activeLecture.timeline.length,
+      });
+    }
+  } else {
+    if (lectureToggleBtn) lectureToggleBtn.textContent = t("btnLectureStart");
+    if (lectureStatusBadge) lectureStatusBadge.textContent = t("lectureStatusIdle");
+  }
+}
+
+if (langToggle) {
+  langToggle.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-lang]");
+    if (!btn) return;
+    const nextLang = btn.dataset.lang;
+    if (nextLang && nextLang !== getLang()) {
+      applyLanguage(nextLang);
+    }
+  });
+}
+
+// Initialize lecture dashboard, language preference & load saved lecture sessions on startup
 initLectureCharts();
-updateLectureDashboard();
+applyLanguage(getLang());
 loadLecturesFromServer();
